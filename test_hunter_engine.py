@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -20,10 +21,14 @@ from hunter_engine import (
     extract_phones_from_text,
     extract_socials_from_html,
     extract_title_from_html,
+    generate_personalized_email_gemini,
     google_search_dork,
     is_safe_public_url,
     normalize_brevo_api_key,
     normalize_store_url,
+    normalize_gemini_api_key,
+    verify_gemini_api_key,
+    send_brevo_email,
     parse_bulk_brevo_accounts,
     parse_google_search_html,
     parse_retry_after,
@@ -360,6 +365,31 @@ class HunterEngineTests(unittest.TestCase):
         limiter.record_success()
         self.assertEqual(limiter.consecutive_429, 0)
 
+    def test_legacy_outreach_settings_disable_auto_switch_on_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy.db")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE outreach_settings (
+                        id INTEGER PRIMARY KEY,
+                        auto_send_enabled INTEGER NOT NULL DEFAULT 0,
+                        multi_account_auto_switch INTEGER NOT NULL DEFAULT 1,
+                        stop_hunt_on_quota INTEGER NOT NULL DEFAULT 1,
+                        per_account_limit INTEGER NOT NULL DEFAULT 250,
+                        signoff_name TEXT NOT NULL DEFAULT 'Nadeem',
+                        app_name TEXT NOT NULL DEFAULT 'Stockly',
+                        app_url TEXT NOT NULL DEFAULT 'https://apps.shopify.com/oos-sorter'
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO outreach_settings (id, multi_account_auto_switch) VALUES (1, 1)"
+                )
+
+            db = HunterDatabase(db_path)
+            self.assertFalse(db.get_outreach_settings()["multi_account_auto_switch"])
+
     def test_brevo_bulk_parser_key_masking_and_250_auto_switch(self):
         bulk_raw = """
         # Comment ignored
@@ -375,6 +405,7 @@ class HunterEngineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db = HunterDatabase(os.path.join(tmpdir, "brevo.db"))
+            self.assertFalse(db.get_outreach_settings()["multi_account_auto_switch"])
             added = db.add_brevo_accounts([
                 {
                     "label": "Acct A",
@@ -456,6 +487,9 @@ class HunterEngineTests(unittest.TestCase):
             self.assertEqual(r3["account_label"], "Acct B")
             self.assertIn("Acct B", r3["switched_notice"])
 
+            db.update_outreach_settings({"per_account_limit": 180})
+            self.assertEqual([account["daily_limit"] for account in db.list_brevo_accounts()], [180, 180])
+
     def test_brevo_key_normalization_verify_update_and_auth_failover(self):
         import io
         import urllib.error
@@ -516,6 +550,8 @@ class HunterEngineTests(unittest.TestCase):
             def fake_gen(st, cfg):
                 return {"subject": "Quick fix", "body": "Hi team,\n\nBest,\nNadeem"}
 
+            db.update_outreach_settings({"multi_account_auto_switch": True})
+
             def fake_sender_with_401(acc, to_email, to_name, subj, body):
                 if acc["label"] == "Broken Acct 1":
                     return {"ok": False, "error": "Brevo HTTP 401: Key not found", "quota_exhausted": False, "auth_error": True}
@@ -527,13 +563,160 @@ class HunterEngineTests(unittest.TestCase):
 
             updated = db.update_brevo_account(
                 added[0]["id"],
-                label="Fixed Acct 1",
+                label="Fixed\r\nAcct 1",
+                sender_name="Verified\tSender\r\nInjected",
+                sender_email=" New@Example.com ",
                 api_key=' "api-key: xkeysib-fixed-1111" ',
             )
             self.assertIsNotNone(updated)
             self.assertEqual(updated["label"], "Fixed Acct 1")
+            self.assertEqual(updated["sender_name"], "Verified Sender Injected")
+            self.assertEqual(updated["sender_email"], "new@example.com")
             full_acct = db.get_brevo_account(added[0]["id"], include_secret=True)
             self.assertEqual(full_acct["api_key"], "xkeysib-fixed-1111")
+            with self.assertRaises(ValueError):
+                db.update_brevo_account(added[0]["id"], sender_email="not-an-email")
+
+    def test_gemini_key_storage_verification_and_single_model_generation(self):
+        import io
+        import json
+        import urllib.error
+        from unittest import mock
+
+        secret = "AIzaSy-example-Gemini-key-1234567890"
+        self.assertEqual(normalize_gemini_api_key(f' x-goog-api-key: "{secret}" '), secret)
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(os.environ, {}, clear=True):
+            db = HunterDatabase(os.path.join(tmpdir, "gemini.db"))
+            self.assertFalse(db.get_gemini_status()["configured"])
+            saved = db.save_gemini_config(api_key=secret, model="gemini-2.0-flash")
+            self.assertTrue(saved["configured"])
+            self.assertEqual(saved["source"], "app settings")
+            self.assertEqual(saved["model"], "gemini-2.0-flash")
+            self.assertNotIn(secret, str(saved))
+            self.assertEqual(db.get_gemini_api_key(), secret)
+
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSy-environment-key-123456789"}):
+                self.assertEqual(db.get_gemini_api_key(), secret, "A saved UI key should take precedence over the environment key")
+                db.save_gemini_config(clear=True)
+                env_status = db.get_gemini_status()
+                self.assertTrue(env_status["configured"])
+                self.assertEqual(env_status["source"], "environment")
+                self.assertNotIn("api_key", env_status)
+
+        class FakeResponse:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        key = "AIzaSy-verification-key-123456789"
+        ok_response = FakeResponse(b'{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}')
+        with mock.patch("hunter_engine.urllib.request.urlopen", return_value=ok_response) as mocked:
+            check = verify_gemini_api_key(key, model_name="gemini-2.5-flash")
+            self.assertTrue(check["ok"])
+            request = mocked.call_args.args[0]
+            self.assertIn("/models/gemini-2.5-flash:generateContent", request.full_url)
+            self.assertNotIn(key, request.full_url)
+            headers = {name.lower(): value for name, value in request.header_items()}
+            self.assertEqual(headers["x-goog-api-key"], key)
+
+        generated_response = FakeResponse(
+            b'{"candidates":[{"content":{"parts":[{"text":"{\\"subject\\":\\"A thoughtful stock note\\",\\"body\\":\\"Hello team,\\\\n\\\\nI noticed a sold-out item.\\\\n\\\\nBest,\\\\nAlex\\"}"}]}}]}'
+        )
+        with mock.patch("hunter_engine.urllib.request.urlopen", return_value=generated_response) as mocked:
+            draft = generate_personalized_email_gemini(
+                {"name": "Sample Store", "domain": "sample.test", "url": "https://sample.test", "zero_stock_count": 1},
+                {"gemini_model": "gemini-2.0-flash"},
+                api_key=key,
+            )
+            self.assertEqual(draft["subject"], "A thoughtful stock note")
+            self.assertIn("sold-out item", draft["body"])
+            request = mocked.call_args.args[0]
+            self.assertIn("/models/gemini-2.0-flash:generateContent", request.full_url)
+            self.assertEqual(mocked.call_count, 1, "Drafting should make one request to the selected model")
+
+        bad_response = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(json.dumps({"error": {"message": f"Invalid API key {key}"}}).encode()),
+        )
+        with mock.patch("hunter_engine.urllib.request.urlopen", side_effect=bad_response):
+            failed = verify_gemini_api_key(key)
+            self.assertFalse(failed["ok"])
+            self.assertNotIn(key, failed["error"])
+            self.assertIn("[redacted]", failed["error"])
+
+    def test_suppression_blocks_manual_and_automatic_sends(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "suppression.db"))
+            store = StoreScanResult(
+                domain="samplebrand.com",
+                name="Sample Brand",
+                url="https://samplebrand.com",
+                primary_email="hello@samplebrand.com",
+                all_emails=["hello@samplebrand.com"],
+                has_mixed_stock=True,
+                status="Mixed Stock Match",
+            )
+            store_id = db.upsert_store(store)
+            db.suppress_email("HELLO@SAMPLEBRAND.COM", "Recipient opted out")
+            listed = db.list_stores()[0]
+            self.assertEqual(listed["id"], store_id)
+            self.assertTrue(listed["is_suppressed"])
+            self.assertTrue(db.is_email_suppressed("hello@samplebrand.com"))
+
+            sender_calls = []
+            result = send_personalized_email_with_db(
+                db,
+                {**store.to_dict(), "id": store_id},
+                sender_fn=lambda *_args: sender_calls.append(_args) or {"ok": True},
+                generator_fn=lambda *_args: {"subject": "Test", "body": "Test body"},
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "suppressed")
+            self.assertEqual(sender_calls, [])
+            self.assertTrue(db.unsuppress_email("hello@samplebrand.com"))
+            self.assertFalse(db.is_email_suppressed("hello@samplebrand.com"))
+
+    def test_brevo_send_uses_reply_to_without_custom_delivery_headers(self):
+        import json
+        from unittest import mock
+
+        class FakeResponse:
+            def read(self):
+                return b'{"messageId":"provider-message-1"}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        account = {
+            "api_key": "xkeysib-example-api-key-123456789",
+            "sender_email": "hello@mydomain.com",
+            "sender_name": "Example Sender",
+            "reply_to_email": "replies@mydomain.com",
+        }
+        with mock.patch("hunter_engine.urllib.request.urlopen", return_value=FakeResponse()) as mocked:
+            result = send_brevo_email(account, "team@shop.example", "Shop", "A useful note", "Hello there")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["message_id"], "provider-message-1")
+        request = mocked.call_args.args[0]
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(payload["replyTo"]["email"], "replies@mydomain.com")
+        self.assertIn("textContent", payload)
+        self.assertNotIn("headers", payload)
 
     def test_commoncrawl_discovery_index_failover_and_noise_filter(self):
         import urllib.error

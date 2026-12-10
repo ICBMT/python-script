@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f5f7f8" />
+  <title>StockMix — Shopify research workspace</title>
+  <link rel="stylesheet" href="/app.css" />
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="StockMix home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M4 18.5h16M6.5 15.5V9m5 6.5V5m5 10.5v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m5.5 7 6-3 6 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="brand-copy"><strong>StockMix</strong><small>Shopify research workspace</small></span>
+    </a>
+    <div class="topbar-right">
+      <span class="local-pill"><span class="status-dot"></span> Local workspace</span>
+      <span class="provider-pill" id="providerSummary">Checking setup…</span>
+      <button class="button button-quiet" id="settingsBtn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 15.25a3.25 3.25 0 1 0 0-6.5 3.25 3.25 0 0 0 0 6.5Z" stroke="currentColor" stroke-width="1.7"/><path d="m19.1 13.9 1.1.85-1.35 2.35-1.3-.52a7.7 7.7 0 0 1-1.6.92l-.2 1.4h-2.7l-.2-1.4a7.7 7.7 0 0 1-1.6-.92l-1.3.52-1.35-2.35 1.1-.85a7.5 7.5 0 0 1 0-1.85l-1.1-.85 1.35-2.35 1.3.52a7.7 7.7 0 0 1 1.6-.92l.2-1.4h2.7l.2 1.4a7.7 7.7 0 0 1 1.6.92l1.3-.52 1.35 2.35-1.1.85a7.5 7.5 0 0 1 0 1.85Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        <span>Settings</span>
+      </button>
+      <div class="export-menu">
+        <a class="button button-primary" href="/api/export/csv">Export leads <span aria-hidden="true">↓</span></a>
+        <div class="export-dropdown">
+          <a href="/api/export/csv">CSV</a>
+          <a href="/api/export/json">JSON</a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-shell">
+    <section class="welcome-row">
+      <div class="welcome-copy">
+        <div class="eyebrow"><span class="eyebrow-line"></span> SHOPIFY OPPORTUNITY FINDER</div>
+        <h1>Find the stores where<br /><span>stock gets lost in the mix.</span></h1>
+        <p class="welcome-description">Spot storefronts with sold-out products buried between available items, then review the store and draft a thoughtful, relevant introduction.</p>
+      </div>
+      <div class="welcome-card">
+        <div class="welcome-card-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 6h14M5 12h8M5 18h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="17" cy="15" r="3.5" fill="currentColor"/><path d="m15.6 15 1 1 1.8-2" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div><strong>Research first. Send with care.</strong><p>Manual review is the default. Automatic sending requires a separate, explicit opt-in.</p></div>
+      </div>
+    </section>
+
+    <section class="metrics-grid" aria-label="Lead summary">
+      <article class="metric-card metric-dark"><div class="metric-top"><span>Stores scanned</span><span class="metric-icon">↗</span></div><strong id="statTotal">0</strong><small>Saved in this workspace</small></article>
+      <article class="metric-card"><div class="metric-top"><span>Mixed-stock matches</span><span class="metric-symbol symbol-green">◒</span></div><strong id="statMixed">0</strong><small>Available and sold-out items coexist</small></article>
+      <article class="metric-card"><div class="metric-top"><span>Store emails found</span><span class="metric-symbol symbol-blue">✉</span></div><strong id="statEmails">0</strong><small>Public contact details only</small></article>
+      <article class="metric-card"><div class="metric-top"><span>Sold-out products</span><span class="metric-symbol symbol-amber">▤</span></div><strong id="statZero">0</strong><small>Across all scanned stores</small></article>
+    </section>
+
+    <section class="discovery-grid">
+      <article class="panel discovery-panel">
+        <div class="panel-heading">
+          <div><span class="section-kicker">DISCOVERY</span><h2>Build a store list</h2><p>Choose a source. Scans run in the background and results appear here.</p></div>
+          <span class="safe-tag"><span class="status-dot"></span> Respectful crawl pacing</span>
+        </div>
+
+        <div class="segmented-tabs" role="tablist" aria-label="Discovery source">
+          <button class="segment active" data-mode="google-continuous" type="button" role="tab" aria-selected="true">Search discovery</button>
+          <button class="segment" data-mode="urls" type="button" role="tab" aria-selected="false">Paste stores</button>
+          <button class="segment" data-mode="curated" type="button" role="tab" aria-selected="false">Niche packs</button>
+        </div>
+
+        <div id="modeGoogle" class="mode-content">
+          <div class="form-grid form-grid-search">
+            <div class="field field-wide"><label for="dorkInput">Search query</label><input id="dorkInput" class="mono-input" type="text" value='inurl:"/collections/all" "Sold out" "Powered by Shopify"' /></div>
+            <div class="field"><label for="extraInput">Optional niche</label><input id="extraInput" type="text" placeholder="e.g. coffee, apparel, skincare" /></div>
+            <div class="field field-small"><label for="googleThreads">Workers</label><input id="googleThreads" type="number" min="1" max="6" value="3" /></div>
+          </div>
+          <div class="option-row">
+            <label class="check-option"><input id="fallbackCheck" type="checkbox" checked /><span class="custom-check"></span><span>Use CommonCrawl and public directories during search cooldowns</span></label>
+            <label class="check-option"><input id="rescanCheck" type="checkbox" /><span class="custom-check"></span><span>Include stores already in this list</span></label>
+          </div>
+          <div class="mode-actions"><button id="huntGoogleBtn" class="button button-primary hunt-start" type="button"><span class="button-play">▶</span> Start search discovery</button></div>
+        </div>
+
+        <div id="modeUrls" class="mode-content hidden">
+          <div class="field"><label for="urlsInput">Shopify domains or store URLs</label><textarea id="urlsInput" rows="5" placeholder="northwindroasters.com&#10;shop.example.com&#10;https://another-store.com"></textarea><span class="field-hint">One per line or separated with commas. Only public HTTP(S) storefront URLs are scanned.</span></div>
+          <div class="mode-actions"><button id="huntUrlsBtn" class="button button-primary hunt-start" type="button">Scan these stores <span aria-hidden="true">→</span></button></div>
+        </div>
+
+        <div id="modeCurated" class="mode-content hidden">
+          <div class="form-grid form-grid-curated">
+            <div class="field"><label for="packSelect">Store category</label><select id="packSelect"></select></div>
+            <div class="field field-small"><label for="curatedLimit">Max stores</label><input id="curatedLimit" type="number" min="1" max="30" value="8" /></div>
+          </div>
+          <div class="mode-actions"><button id="huntCuratedBtn" class="button button-primary hunt-start" type="button">Scan niche pack <span aria-hidden="true">→</span></button></div>
+        </div>
+
+        <div class="auto-outreach">
+          <div class="auto-outreach-copy"><strong>Automatic outreach <span class="tag-off">OFF by default</span></strong><p>Only turn this on if you have a lawful basis to contact each recipient. Review your local rules and suppression list first.</p></div>
+          <label class="switch" aria-label="Auto-send eligible outreach"><input id="autoSendCheck" type="checkbox" /><span class="switch-track"></span></label>
+        </div>
+        <div id="autoSendHelp" class="auto-send-help">Manual review is on. Configure Gemini and Brevo in Settings to enable auto-send.</div>
+
+        <div id="errorBanner" class="feedback feedback-error hidden" role="alert"></div>
+        <div id="liveBar" class="scan-progress hidden" aria-live="polite">
+          <div class="scan-progress-top"><div><span class="progress-pulse"></span><strong id="progressLabel">Preparing scan…</strong></div><div class="progress-actions"><span id="progressCounts" class="mono">0 scanned</span><button id="stopHuntBtn" class="button button-danger button-small hidden" type="button">Stop scan</button></div></div>
+          <div class="progress-track"><span id="progressFill"></span></div>
+        </div>
+      </article>
+
+      <aside class="panel readiness-panel">
+        <div class="panel-heading panel-heading-tight"><div><span class="section-kicker">OUTREACH READINESS</span><h2>Before you send</h2></div><span class="readiness-mark" aria-hidden="true">✳</span></div>
+        <div class="readiness-item"><span class="readiness-check" id="geminiReadinessIcon">○</span><div><strong>AI writing</strong><span id="geminiReadiness">Gemini key not configured</span></div><button class="text-button" data-open-settings type="button">Set up</button></div>
+        <div class="readiness-item"><span class="readiness-check" id="brevoReadinessIcon">○</span><div><strong>Email delivery</strong><span id="brevoReadiness">Brevo sender not configured</span></div><button class="text-button" data-open-settings type="button">Set up</button></div>
+        <div class="readiness-divider"></div>
+        <div class="deliverability-note"><div class="note-icon" aria-hidden="true">i</div><div><strong>There is no inbox-placement HTTP flag.</strong><p>Use a verified sender domain with SPF, DKIM and DMARC configured in your DNS and Brevo. Keep outreach relevant, modest and easy to opt out of.</p></div></div>
+        <button class="button button-outline button-full" id="readinessSettingsBtn" type="button">Open setup &amp; deliverability guide <span aria-hidden="true">→</span></button>
+      </aside>
+    </section>
+
+    <section class="panel leads-panel">
+      <div class="leads-heading">
+        <div><span class="section-kicker">YOUR RESEARCH</span><h2>Store prospects <span class="count-chip" id="leadCount">0</span></h2><p>Inspect the stock signal and public contact details before drafting.</p></div>
+        <button class="button button-quiet button-small" id="clearBtn" type="button"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Clear list</button>
+      </div>
+      <div class="table-controls">
+        <div class="filter-tabs" role="tablist" aria-label="Filter stores">
+          <button class="filter-tab active" data-filter="all" type="button">All <span id="countAll">0</span></button>
+          <button class="filter-tab" data-filter="mixed" type="button">Mixed-stock</button>
+          <button class="filter-tab" data-filter="email" type="button">Has email</button>
+          <button class="filter-tab" data-filter="small" type="button">Small / indie</button>
+          <button class="filter-tab" data-filter="uncontacted" type="button">Not contacted</button>
+        </div>
+        <div class="search-field"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" stroke="currentColor" stroke-width="1.7"/><path d="m15.5 15.5 4.2 4.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><input id="searchBox" type="search" placeholder="Search stores, contacts, niches…" aria-label="Search stores" /><kbd>/</kbd></div>
+      </div>
+      <div class="table-wrap">
+        <table class="lead-table">
+          <thead><tr><th scope="col">Store</th><th scope="col">Stock signal</th><th scope="col">Public contact</th><th scope="col">Research status</th><th scope="col" class="action-column">Action</th></tr></thead>
+          <tbody id="tableBody"><tr><td class="empty-row" colspan="5">Loading saved stores…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="table-footer"><span id="tableSummary">Showing 0 stores</span><div class="pagination"><button id="prevPage" class="page-button" type="button" aria-label="Previous page">←</button><span id="pageLabel">1 / 1</span><button id="nextPage" class="page-button" type="button" aria-label="Next page">→</button></div></div>
+    </section>
+
+    <footer class="app-footer"><span>StockMix is a local research tool. Respect storefront rate limits and applicable email laws.</span><span>Data stays in your local SQLite workspace.</span></footer>
+  </main>
+
+  <div id="settingsModal" class="modal-backdrop hidden" role="presentation">
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-header"><div><span class="section-kicker">WORKSPACE SETTINGS</span><h2 id="settingsTitle">Connect your tools</h2><p>Keys are kept on this computer and never returned to the browser.</p></div><button class="icon-button" id="closeSettingsBtn" type="button" aria-label="Close settings">×</button></div>
+      <div id="settingsFeedback" class="feedback hidden" role="status"></div>
+      <div class="settings-layout">
+        <nav class="settings-nav" role="tablist" aria-label="Settings sections">
+          <button class="settings-tab active" data-settings-tab="ai" type="button" role="tab" aria-selected="true"><span class="nav-icon">✳</span> AI writing</button>
+          <button class="settings-tab" data-settings-tab="email" type="button" role="tab" aria-selected="false"><span class="nav-icon">↗</span> Email delivery</button>
+          <button class="settings-tab" data-settings-tab="safety" type="button" role="tab" aria-selected="false"><span class="nav-icon">✓</span> Deliverability &amp; opt-outs</button>
+        </nav>
+        <div class="settings-content">
+          <section class="settings-section" id="settingsAi" role="tabpanel">
+            <div class="settings-section-heading"><div><h3>Gemini API</h3><p>Generate a first draft for each store. You can edit every message before sending.</p></div><span id="geminiConfigBadge" class="status-badge status-neutral">Not configured</span></div>
+            <div class="local-secret-note"><span aria-hidden="true">⌂</span><span>Saved in the local SQLite database with owner-only file permissions. Environment key <code>GEMINI_API_KEY</code> is supported too.</span></div>
+            <div class="field"><label for="geminiKeyInput">Gemini API key</label><input id="geminiKeyInput" type="password" autocomplete="new-password" placeholder="Paste a Google AI Studio API key" /><span class="field-hint">Leave blank to keep the current key. The saved value is never sent back to this page.</span></div>
+            <div class="field field-model"><label for="geminiModelInput">Model ID</label><input id="geminiModelInput" type="text" list="geminiModels" value="gemini-2.5-flash" spellcheck="false" /><datalist id="geminiModels"><option value="gemini-2.5-flash"></option><option value="gemini-2.5-flash-lite"></option><option value="gemini-2.0-flash"></option><option value="gemini-2.0-flash-lite"></option></datalist><span class="field-hint">Model IDs change over time; choose one available to your Google AI Studio project.</span></div>
+            <div class="button-row"><button id="testGeminiBtn" class="button button-outline" type="button">Test connection</button><button id="saveGeminiBtn" class="button button-primary" type="button">Verify &amp; save</button><button id="clearGeminiBtn" class="text-button text-danger hidden" type="button">Remove saved key</button></div>
+            <p class="external-help">Create or manage keys in <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio <span aria-hidden="true">↗</span></a>.</p>
+          </section>
+
+          <section class="settings-section hidden" id="settingsEmail" role="tabpanel">
+            <div class="settings-section-heading"><div><h3>Brevo sender</h3><p>Connect a verified sender through Brevo's API v3.</p></div><span id="brevoConfigBadge" class="status-badge status-neutral">Not configured</span></div>
+            <div class="info-banner"><strong>Use a real, verified sender.</strong> A Brevo API key connects the app; it does not authenticate your domain. Configure SPF, DKIM and DMARC in your DNS provider and verify the sender in Brevo. TLS is already validated by Python's HTTPS client; adding custom HTTP headers cannot force inbox placement.</div>
+            <div class="settings-subsection">
+              <div class="subsection-heading"><h4>Sending preferences</h4><button id="saveSettingsBtn" class="button button-primary button-small" type="button">Save preferences</button></div>
+              <div class="form-grid settings-form-grid">
+                <div class="field"><label for="autoSwitchSelect">When a sender reaches the app limit</label><select id="autoSwitchSelect"><option value="0">Stop and wait for review</option><option value="1">Fail over to another verified sender</option></select><span class="field-hint">Failover is for separate legitimate senders—not a way around provider limits.</span></div>
+                <div class="field"><label for="perLimitInput">App-side daily cap per sender</label><input id="perLimitInput" type="number" min="1" max="300" value="250" /><span class="field-hint">This is an additional conservative guardrail, not your Brevo plan limit.</span></div>
+                <div class="field"><label for="signoffInput">Sign-off name</label><input id="signoffInput" type="text" value="" maxlength="80" /></div>
+                <div class="field"><label for="replyToInput">Reply-to email</label><input id="replyToInput" type="email" placeholder="hello@yourdomain.com" /></div>
+                <div class="field"><label for="appNameInput">App name in drafts</label><input id="appNameInput" type="text" maxlength="120" /></div>
+                <div class="field"><label for="appUrlInput">App listing URL</label><input id="appUrlInput" type="url" placeholder="https://apps.shopify.com/…" maxlength="240" /></div>
+                <div class="field field-full"><label for="businessAddressInput">Business mailing address (if required for your recipients)</label><input id="businessAddressInput" type="text" maxlength="240" placeholder="Business name, street, city, postal code, country" /><span class="field-hint">If provided, Gemini will include it in the footer. Requirements vary by jurisdiction; this tool is not legal advice.</span></div>
+              </div>
+              <label class="check-option quota-option"><input id="stopOnQuotaCheck" type="checkbox" checked /><span class="custom-check"></span><span>Stop an automatic scan when all configured senders hit the app-side cap</span></label>
+            </div>
+            <div class="settings-subsection">
+              <div class="subsection-heading"><div><h4>Configured Brevo accounts</h4><p>Secrets are masked; use Edit to replace a key.</p></div></div>
+              <div class="table-wrap compact-table"><table><thead><tr><th>Sender</th><th>Key</th><th>Sent / cap</th><th>Actions</th></tr></thead><tbody id="brevoAccountsBody"><tr><td colspan="4" class="empty-row">Loading accounts…</td></tr></tbody></table></div>
+            </div>
+            <div class="settings-subsection">
+              <h4>Add and verify a Brevo account</h4>
+              <div class="form-grid account-form-grid">
+                <div class="field"><label for="bLabel">Account label</label><input id="bLabel" type="text" placeholder="Primary sender" /></div>
+                <div class="field"><label for="bName">Sender name</label><input id="bName" type="text" placeholder="Your name" /></div>
+                <div class="field"><label for="bEmail">Verified sender email</label><input id="bEmail" type="email" placeholder="hello@yourdomain.com" /></div>
+                <div class="field"><label for="bKey">Brevo API v3 key</label><input id="bKey" type="password" autocomplete="new-password" placeholder="xkeysib-…" /></div>
+              </div>
+              <div class="button-row"><button id="testSingleBrevoBtn" class="button button-outline" type="button">Test key</button><button id="addSingleBrevoBtn" class="button button-primary" type="button">Verify &amp; add sender</button></div>
+              <details class="bulk-import"><summary>Import multiple existing senders</summary><p>One per line: <code>label | sender_name | sender_email | xkeysib-…</code>. Imported entries are not verified automatically; test each before use.</p><textarea id="bulkBrevoText" rows="3" placeholder="Primary | Your Name | hello@yourdomain.com | xkeysib-…"></textarea><button id="addBulkBrevoBtn" class="button button-outline button-small" type="button">Import senders</button></details>
+            </div>
+            <div class="settings-subsection">
+              <div class="subsection-heading"><h4>Recent outbox</h4><span class="field-hint">A send log, not a delivery or inbox-placement guarantee.</span></div>
+              <div class="table-wrap compact-table"><table><thead><tr><th>Store / recipient</th><th>Subject</th><th>Result</th><th>When</th></tr></thead><tbody id="outboxBody"><tr><td colspan="4" class="empty-row">No messages yet.</td></tr></tbody></table></div>
+            </div>
+          </section>
+
+          <section class="settings-section hidden" id="settingsSafety" role="tabpanel">
+            <div class="settings-section-heading"><div><h3>Deliverability &amp; opt-outs</h3><p>Good authentication and respectful sending matter more than custom HTTP headers.</p></div></div>
+            <div class="checklist">
+              <div class="checklist-item"><span>01</span><div><strong>Authenticate your sender domain</strong><p>Publish the SPF and DKIM records shown in Brevo. Publish a DMARC record and confirm alignment for the visible From domain.</p></div></div>
+              <div class="checklist-item"><span>02</span><div><strong>Keep messages expected and relevant</strong><p>Use an address you are authorized to contact, keep volume modest, avoid misleading subjects, and stop if a recipient opts out.</p></div></div>
+              <div class="checklist-item"><span>03</span><div><strong>Use a real reply path and clear identity</strong><p>Set a monitored Reply-To, identify yourself accurately, and add the business mailing address above when required by your jurisdiction.</p></div></div>
+              <div class="checklist-item"><span>04</span><div><strong>Do not fake mail headers</strong><p>There is no HTTP flag that prevents spam placement. Do not spoof authentication or add a fake one-click unsubscribe header; the unsubscribe URL must actually work.</p></div></div>
+            </div>
+            <div class="suppression-panel">
+              <div class="subsection-heading"><div><h4>Do-not-contact list</h4><p>Suppressed addresses are blocked by the app for both manual and automatic sends.</p></div><span id="suppressionCount" class="count-chip">0</span></div>
+              <div class="form-grid suppression-form"><div class="field"><label for="suppressionEmail">Email address</label><input id="suppressionEmail" type="email" placeholder="person@company.com" /></div><div class="field"><label for="suppressionReason">Reason (optional)</label><input id="suppressionReason" type="text" placeholder="Opted out, bounced, do not contact…" maxlength="240" /></div><button id="addSuppressionBtn" class="button button-outline" type="button">Add address</button></div>
+              <div class="table-wrap compact-table"><table><thead><tr><th>Email</th><th>Reason</th><th>Added</th><th></th></tr></thead><tbody id="suppressionBody"><tr><td colspan="4" class="empty-row">No suppressed addresses.</td></tr></tbody></table></div>
+            </div>
+            <p class="settings-footnote">The suppression list and outbox are stored in this local database. Keep a backup and do not expose this local app or database to the public internet.</p>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="composerModal" class="modal-backdrop hidden" role="presentation">
+    <section class="modal composer-modal" role="dialog" aria-modal="true" aria-labelledby="composerTitle">
+      <div class="modal-header"><div><span class="section-kicker">REVIEW BEFORE SENDING</span><h2 id="composerTitle">Draft an introduction</h2><p id="composerStoreMeta">Personalized draft for a Shopify store.</p></div><button class="icon-button" id="closeComposerBtn" type="button" aria-label="Close composer">×</button></div>
+      <div id="compFeedback" class="feedback hidden" role="status"></div>
+      <div class="composer-recipient-row"><div class="field"><label for="compTo">Recipient</label><input id="compTo" type="email" /></div><button id="suppressCompBtn" class="button button-outline button-small" type="button">Do not contact</button></div>
+      <div class="field"><label for="compSubject">Subject</label><input id="compSubject" type="text" maxlength="180" /></div>
+      <div class="field"><div class="field-label-row"><label for="compBody">Message</label><span id="draftStatus" class="draft-status">Editable plain text</span></div><textarea id="compBody" rows="11" maxlength="6000" placeholder="Write or generate a short, relevant first-contact note…"></textarea></div>
+      <div class="composer-tools"><button id="regenAiBtn" class="text-button" type="button">↻ Regenerate draft</button><button id="copyDraftBtn" class="text-button" type="button">Copy draft</button></div>
+      <label class="review-check"><input id="reviewedCheck" type="checkbox" /><span class="custom-check"></span><span>I reviewed the recipient, factual claims, and message. I will honor any opt-out and applicable email rules.</span></label>
+      <div class="composer-footer"><span class="composer-footnote" id="composerFootnote">Only one send per address is allowed. Suppressed addresses are blocked.</span><button id="sendCompBtn" class="button button-primary" type="button" disabled>Send this email <span aria-hidden="true">→</span></button></div>
+    </section>
+  </div>
+</body>
+</html>

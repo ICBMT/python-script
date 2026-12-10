@@ -1,0 +1,2 @@
+# StockMix Hunter uses pure Python 3.9+ standard library modules only.
+# No third-party pip packages are required to run `python3 app.py`.

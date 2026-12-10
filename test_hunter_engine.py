@@ -1,0 +1,662 @@
+import os
+import tempfile
+import threading
+import unittest
+
+from hunter_engine import (
+    ALL_TYPE_FALLBACK_POOL,
+    GoogleRateLimitController,
+    HunterDatabase,
+    StoreScanResult,
+    _alternate_store_urls,
+    _fetch_via_curl,
+    analyze_collections_html,
+    analyze_products_catalog,
+    classify_store_scale,
+    detect_shopify_markers,
+    discover_commoncrawl_shopify_hosts,
+    extract_addresses_from_html,
+    extract_emails_from_text,
+    extract_phones_from_text,
+    extract_socials_from_html,
+    extract_title_from_html,
+    google_search_dork,
+    is_safe_public_url,
+    normalize_brevo_api_key,
+    normalize_store_url,
+    parse_bulk_brevo_accounts,
+    parse_google_search_html,
+    parse_retry_after,
+    run_continuous_google_hunt,
+    scan_shopify_store,
+    send_personalized_email_with_db,
+    verify_brevo_account,
+)
+
+
+class HunterEngineTests(unittest.TestCase):
+    def test_url_normalization_and_ssrf_protection(self):
+        self.assertEqual(normalize_store_url("kotn.com"), "https://kotn.com")
+        self.assertEqual(normalize_store_url("http://shop.example.org/products"), "http://shop.example.org")
+        self.assertIsNone(normalize_store_url("javascript:alert(1)"))
+        self.assertIsNone(normalize_store_url("http://localhost:3000"))
+
+        safe_local, _ = is_safe_public_url("http://127.0.0.1/admin", resolve_dns=False)
+        self.assertFalse(safe_local)
+
+        safe_meta, _ = is_safe_public_url("http://169.254.169.254/latest/meta-data", resolve_dns=False)
+        self.assertFalse(safe_meta)
+
+        safe_priv, _ = is_safe_public_url("http://192.168.1.50", resolve_dns=False)
+        self.assertFalse(safe_priv)
+
+        safe_pub, _ = is_safe_public_url("https://8.8.8.8", resolve_dns=False)
+        self.assertTrue(safe_pub)
+
+        self.assertEqual(
+            _alternate_store_urls("https://indieshop.com"),
+            ["https://www.indieshop.com", "http://indieshop.com", "http://www.indieshop.com"],
+        )
+        self.assertEqual(
+            _alternate_store_urls("https://www.indieshop.com"),
+            ["https://indieshop.com", "http://www.indieshop.com"],
+        )
+        self.assertEqual(
+            _alternate_store_urls("https://indieshop.myshopify.com"),
+            ["http://indieshop.myshopify.com"],
+        )
+
+        with self.assertRaises(ValueError):
+            _fetch_via_curl("http://127.0.0.1/admin", timeout=2)
+
+    def test_trailing_slash_product_anchors_and_http_429_reachability(self):
+        import urllib.error
+        from unittest import mock
+
+        slash_html = """
+        <ul class="grid">
+          <li class="grid__item"><a href="/products/sheet-one/">Sheet One</a><span>$99</span></li>
+          <li class="grid__item"><span class="badge">Sold out</span><a href="/products/sheet-two/">Sheet Two</a></li>
+          <li class="grid__item"><a href="/products/sheet-three/?variant=1">Sheet Three</a><span>Add to cart</span></li>
+        </ul>
+        """
+        res = analyze_collections_html(slash_html, "https://www.bollandbranch.com")
+        self.assertTrue(res["detected"])
+        self.assertTrue(res["has_mixed_stock"])
+        self.assertEqual(res["orderable_count"], 2)
+        self.assertEqual(res["zero_stock_count"], 1)
+
+        with mock.patch("hunter_engine.is_safe_public_url", return_value=(True, "")), mock.patch(
+            "hunter_engine.fetch_url",
+            side_effect=urllib.error.HTTPError("https://ratelimited.example", 429, "Too Many Requests", {}, None),
+        ):
+            r429 = scan_shopify_store("https://ratelimited.example", timeout=3)
+            self.assertEqual(r429.status, "Rate-Limited (HTTP 429)")
+
+        with mock.patch("hunter_engine.is_safe_public_url", return_value=(True, "")), mock.patch(
+            "hunter_engine.fetch_url",
+            side_effect=Exception("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"),
+        ):
+            rss = scan_shopify_store("https://badcert.example", timeout=3)
+            self.assertEqual(rss.status, "SSL Certificate Error")
+
+    def test_parse_google_search_html_and_captcha_detection(self):
+        serp_html = """
+        <html><body>
+          <a href="/url?q=https://indieceramic.myshopify.com/collections/all&sa=U">Indie Ceramic</a>
+          <a href="https://smallroastery.com/collections/all">Small Roastery</a>
+          <a href="/url?q=https://support.google.com/websearch">Google Help</a>
+        </body></html>
+        """
+        urls, blocked = parse_google_search_html(serp_html)
+        self.assertFalse(blocked)
+        self.assertIn("https://indieceramic.myshopify.com", urls)
+        self.assertIn("https://smallroastery.com", urls)
+        self.assertNotIn("https://support.google.com", urls)
+
+        captcha_html = "<html><body>Our systems have detected unusual traffic from your computer network. /sorry/index</body></html>"
+        urls_c, blocked_c = parse_google_search_html(captcha_html)
+        self.assertTrue(blocked_c)
+        self.assertEqual(urls_c, [])
+
+    def test_analyze_products_catalog_and_collections_fallback(self):
+        products = [
+            {
+                "title": "Ceramic Dripper",
+                "handle": "ceramic-dripper",
+                "variants": [{"available": True, "price": "35.00"}],
+            },
+            {
+                "title": "Limited Brass Kettle",
+                "handle": "limited-brass-kettle",
+                "variants": [
+                    {"available": False, "price": "195.00"},
+                    {"available": False, "price": "205.00"},
+                ],
+            },
+            {
+                "title": "Pour Over Carafe",
+                "handle": "pour-over-carafe",
+                "variants": [
+                    {"available": True, "price": "45.00"},
+                    {"available": False, "price": "50.00"},
+                ],
+            },
+        ]
+        metrics = analyze_products_catalog(products, "https://samplecoffee.com")
+        self.assertTrue(metrics["has_mixed_stock"])
+        self.assertEqual(metrics["total_products"], 3)
+        self.assertEqual(metrics["orderable_count"], 2)
+        self.assertEqual(metrics["zero_stock_count"], 1)
+        self.assertEqual(classify_store_scale(3), "Small / Indie")
+        self.assertEqual(classify_store_scale(90), "Mid-Size")
+        self.assertEqual(classify_store_scale(220), "Large Catalog")
+
+        coll_html = """
+        <div class="grid">
+          <a href="/products/mug-one">Mug One</a><span>Add to cart</span>
+          <a href="/products/mug-two">Mug Two</a><span>Sold out</span>
+          <a href="/products/mug-three">Mug Three</a><span>Add to cart</span>
+        </div>
+        """
+        coll_res = analyze_collections_html(coll_html, "https://indieshop.com")
+        self.assertTrue(coll_res["detected"])
+        self.assertTrue(coll_res["has_mixed_stock"])
+        self.assertEqual(coll_res["zero_stock_count"], 1)
+        self.assertEqual(coll_res["orderable_count"], 2)
+        self.assertEqual(coll_res["in_between_zero_count"], 1)
+        self.assertEqual(coll_res["interleaved_transitions"], 2)
+
+        # Ensure localization JSON inside <script> tags does not trigger false OOS
+        noisy_script_html = """
+        <html>
+          <script>window.themeStrings = {"soldOut": "Sold out", "unavailable": "Out of stock"};</script>
+          <div class="grid">
+            <a href="/products/item-a">Item A</a><span>Add to cart</span>
+            <a href="/products/item-b">Item B</a><span>Add to cart</span>
+          </div>
+        </html>
+        """
+        noisy_res = analyze_collections_html(noisy_script_html, "https://cleanshop.com")
+        self.assertTrue(noisy_res["detected"])
+        self.assertFalse(noisy_res["has_mixed_stock"])
+        self.assertEqual(noisy_res["zero_stock_count"], 0)
+        self.assertEqual(noisy_res["orderable_count"], 2)
+
+        card_wrapped_html = """
+        <ul class="product-grid">
+          <li class="grid__item">
+            <div class="card-wrapper">
+              <a href="/products/item-one"><img></a>
+              <a href="/products/item-one">Item One</a><span>$20</span>
+            </div>
+          </li>
+          <li class="grid__item">
+            <div class="card-wrapper">
+              <span class="badge">Sold out</span>
+              <a href="/products/item-two">Item Two</a><span>$35</span>
+            </div>
+          </li>
+          <li class="grid__item">
+            <div class="card-wrapper">
+              <a href="/products/item-three">Item Three</a><span>Add to cart</span>
+            </div>
+          </li>
+        </ul>
+        """
+        card_res = analyze_collections_html(card_wrapped_html, "https://dawnshop.com")
+        self.assertTrue(card_res["has_mixed_stock"])
+        self.assertEqual(card_res["orderable_count"], 2)
+        self.assertEqual(card_res["zero_stock_count"], 1)
+        self.assertEqual(card_res["in_between_zero_count"], 1)
+        self.assertEqual(card_res["interleaved_transitions"], 2)
+
+        # Distinguish strictly grouped-at-end vs in-between 0-stock + .js cents + inventory fallback
+        grouped_products = [
+            {"title": "Alpha", "handle": "alpha", "variants": [{"available": True, "price": 2500}]},
+            {"title": "Beta", "handle": "beta", "variants": [{"available": True, "price": "30.00"}]},
+            {
+                "title": "Gamma",
+                "handle": "gamma",
+                "price_min": 4250,
+                "variants": [
+                    {"inventory_management": "shopify", "inventory_policy": "deny", "inventory_quantity": 0, "price": 4250}
+                ],
+            },
+        ]
+        grouped_metrics = analyze_products_catalog(grouped_products, "https://groupedshop.com")
+        self.assertTrue(grouped_metrics["has_mixed_stock"])
+        self.assertEqual(grouped_metrics["in_between_zero_count"], 0)
+        self.assertEqual(grouped_metrics["interleaved_transitions"], 1)
+        self.assertEqual(grouped_metrics["zero_stock_samples"][0]["price"], "42.50")
+
+        interleaved_products = [
+            {"title": "First", "handle": "first", "variants": [{"available": True, "price": "20.00"}]},
+            {"title": "Middle OOS", "handle": "middle-oos", "variants": [{"available": False, "price": 1995}]},
+            {"title": "Last", "handle": "last", "variants": [{"available": True, "price": "25.00"}]},
+        ]
+        interleaved_metrics = analyze_products_catalog(interleaved_products, "https://interleavedshop.com")
+        self.assertTrue(interleaved_metrics["has_mixed_stock"])
+        self.assertEqual(interleaved_metrics["in_between_zero_count"], 1)
+        self.assertEqual(interleaved_metrics["interleaved_transitions"], 2)
+
+    def test_contact_extraction_and_filtering(self):
+        sample_html = """
+        <html>
+          <head>
+            <title>Northwind Roasters | Specialty Coffee</title>
+            <script type="application/ld+json">
+              {"@type": "PostalAddress", "streetAddress": "742 Evergreen Way", "addressLocality": "Portland", "addressRegion": "OR", "postalCode": "97205"}
+            </script>
+          </head>
+          <body>
+            <script src="https://cdn.shopify.com/s/files/theme.js"></script>
+            <img src="hero@2x.png" />
+            <a href="mailto:hello@northwindroasters.com">Email us</a>
+            <p>Privacy inquiries: privacy@northwindroasters.com, noreply@northwindroasters.com, error@sentry.io, sales@northwindroasters.com.If</p>
+            <a href="tel:+1 (503) 555-0192">Call</a>
+            <a href="https://www.instagram.com/northwindroasters">IG</a>
+            <a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">Video</a>
+            <a href="https://www.facebook.com/sharer/sharer.php?u=test">Share</a>
+          </body>
+        </html>
+        """
+        self.assertTrue(detect_shopify_markers(sample_html))
+        self.assertEqual(extract_title_from_html(sample_html), "Northwind Roasters")
+
+        emails = extract_emails_from_text(sample_html, "northwindroasters.com")
+        self.assertEqual(emails[0], "hello@northwindroasters.com")
+        self.assertIn("privacy@northwindroasters.com", emails)
+        self.assertIn("sales@northwindroasters.com", emails)
+        self.assertNotIn("sales@northwindroasters.com.if", emails)
+        self.assertNotIn("error@sentry.io", emails)
+        self.assertNotIn("noreply@northwindroasters.com", emails)
+
+        phones = extract_phones_from_text(sample_html)
+        self.assertEqual(phones, ["+1 (503) 555-0192"])
+
+        socials = extract_socials_from_html(sample_html)
+        self.assertEqual(socials.get("instagram"), "https://instagram.com/northwindroasters")
+        self.assertNotIn("facebook", socials)
+        self.assertNotIn("youtube", socials)
+
+        addrs = extract_addresses_from_html(sample_html)
+        self.assertEqual(addrs, ["742 Evergreen Way, Portland, OR, 97205"])
+
+    def test_sqlite_database_roundtrip_and_csv(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "test.db"))
+            rec = StoreScanResult(
+                domain="northwindroasters.com",
+                name="Northwind Roasters",
+                url="https://northwindroasters.com",
+                is_shopify=True,
+                status="Mixed Stock Match",
+                has_mixed_stock=True,
+                store_scale="Small / Indie",
+                discovery_source="Google Search",
+                detection_method="Collections JSON (12 SKUs)",
+                total_products=12,
+                orderable_count=9,
+                zero_stock_count=3,
+                in_between_zero_count=2,
+                interleaved_transitions=4,
+                mix_ratio=25.0,
+                primary_email="hello@northwindroasters.com",
+                all_emails=["hello@northwindroasters.com", "wholesale@northwindroasters.com"],
+                phones=["+1 503-555-0192"],
+                socials={"instagram": "https://instagram.com/northwindroasters"},
+                addresses=["742 Evergreen Way, Portland, OR, 97205"],
+            )
+            store_id = db.upsert_store(rec)
+            self.assertGreater(store_id, 0)
+
+            rows = db.list_stores()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["primary_email"], "hello@northwindroasters.com")
+            self.assertEqual(rows[0]["store_scale"], "Small / Indie")
+            self.assertEqual(rows[0]["discovery_source"], "Google Search")
+            self.assertEqual(rows[0]["detection_method"], "Collections JSON (12 SKUs)")
+            self.assertEqual(rows[0]["in_between_zero_count"], 2)
+            self.assertTrue(rows[0]["has_mixed_stock"])
+
+            csv_out = db.export_csv_text()
+            self.assertIn("Northwind Roasters", csv_out)
+            self.assertIn("Collections JSON (12 SKUs)", csv_out)
+
+            self.assertTrue(db.delete_store(store_id))
+            self.assertEqual(len(db.list_stores()), 0)
+
+    def test_google_429_rate_limiter_and_retry_after(self):
+        self.assertEqual(parse_retry_after("120"), 120.0)
+        self.assertEqual(parse_retry_after("2000"), 900.0)
+        self.assertEqual(parse_retry_after("invalid"), 0.0)
+        self.assertEqual(parse_retry_after(None), 0.0)
+
+        now = [1000.0]
+        limiter = GoogleRateLimitController(min_interval_sec=0.0, jitter_sec=0.0, clock=lambda: now[0])
+        self.assertEqual(limiter.in_cooldown(), (False, 0))
+
+        wait_1 = limiter.record_429()
+        self.assertGreaterEqual(wait_1, 38.0)
+        self.assertEqual(limiter.consecutive_429, 1)
+        in_cd, rem = limiter.in_cooldown()
+        self.assertTrue(in_cd)
+        self.assertGreater(rem, 0)
+
+        # google_search_dork must short-circuit without network call while in cooldown
+        dork_res = google_search_dork(rate_limiter=limiter)
+        self.assertTrue(dork_res["rate_limited"])
+        self.assertEqual(dork_res["urls"], [])
+        self.assertGreater(dork_res["cooldown_remaining"], 0)
+
+        # Retry-After larger than backoff overrides ladder
+        wait_2 = limiter.record_429("360")
+        self.assertGreaterEqual(wait_2, 360.0)
+
+        # Cooldown expires cleanly once clock advances, and success resets streak
+        now[0] += wait_2 + 5.0
+        self.assertEqual(limiter.in_cooldown(), (False, 0))
+        limiter.record_success()
+        self.assertEqual(limiter.consecutive_429, 0)
+
+    def test_brevo_bulk_parser_key_masking_and_250_auto_switch(self):
+        bulk_raw = """
+        # Comment ignored
+        Primary | Nadeem | nadeem1@example.com | xkeysib-secretkey-one-9999
+        Nadeem Two | nadeem2@example.com | xkeysib-secretkey-two-8888
+        nadeem3@example.com | xkeysib-secretkey-one-9999
+        """
+        parsed = parse_bulk_brevo_accounts(bulk_raw, default_limit=250)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["label"], "Primary")
+        self.assertEqual(parsed[0]["daily_limit"], 250)
+        self.assertEqual(parsed[1]["sender_email"], "nadeem2@example.com")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "brevo.db"))
+            added = db.add_brevo_accounts([
+                {
+                    "label": "Acct A",
+                    "sender_name": "Nadeem",
+                    "sender_email": "a@example.com",
+                    "api_key": "xkeysib-supersecret-1111",
+                    "daily_limit": 2,
+                },
+                {
+                    "label": "Acct B",
+                    "sender_name": "Nadeem",
+                    "sender_email": "b@example.com",
+                    "api_key": "xkeysib-supersecret-2222",
+                    "daily_limit": 250,
+                },
+            ])
+            self.assertEqual(len(added), 2)
+            # Secrets must never appear in list_brevo_accounts
+            listed = db.list_brevo_accounts()
+            for item in listed:
+                self.assertNotIn("api_key", item)
+                self.assertIn("••••", item["api_key_masked"])
+
+            store = {
+                "id": 1,
+                "domain": "artatfrench.com",
+                "name": "Art at French",
+                "url": "https://artatfrench.com",
+                "primary_email": "team@artatfrench.com",
+                "orderable_count": 10,
+                "zero_stock_count": 2,
+                "in_between_zero_count": 1,
+                "orderable_samples": [{"title": "Oil Painting Workshop"}],
+                "zero_stock_samples": [{"title": "Metalsmithing Spring"}],
+            }
+
+            sent_log = []
+
+            def fake_gen(st, cfg):
+                return {"subject": f"Quick fix for {st['name']}", "body": "Hi team,\n\nBest,\nNadeem"}
+
+            def fake_send(acc, to_email, to_name, subj, body):
+                sent_log.append((acc["label"], to_email, subj))
+                return {"ok": True, "message_id": f"msg-{len(sent_log)}"}
+
+            # Send 1 & 2 exhaust Acct A (daily_limit=2)
+            r1 = send_personalized_email_with_db(
+                db, {**store, "primary_email": "one@shop.com"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            r2 = send_personalized_email_with_db(
+                db, {**store, "primary_email": "two@shop.com"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertTrue(r1["ok"])
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["account_label"], "Acct A")
+            self.assertEqual(r2["sent_count"], 2)
+
+            # Duplicate email check
+            dup = send_personalized_email_with_db(
+                db, {**store, "primary_email": "two@shop.com"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertFalse(dup["ok"])
+            self.assertEqual(dup["status"], "duplicate_skipped")
+
+            # Single account mode must stop when Acct A hits limit
+            db.update_outreach_settings({"multi_account_auto_switch": False})
+            stopped = send_personalized_email_with_db(
+                db, {**store, "primary_email": "three@shop.com"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertFalse(stopped["ok"])
+            self.assertTrue(stopped["stopped_due_to_limit"])
+
+            # Enabling auto-switch automatically rolls over to Acct B
+            db.update_outreach_settings({"multi_account_auto_switch": True})
+            r3 = send_personalized_email_with_db(
+                db, {**store, "primary_email": "three@shop.com"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["account_label"], "Acct B")
+            self.assertIn("Acct B", r3["switched_notice"])
+
+    def test_brevo_key_normalization_verify_update_and_auth_failover(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        self.assertEqual(
+            normalize_brevo_api_key('  "api-key: xkeysib-test123 456"\n'),
+            "xkeysib-test123456",
+        )
+        self.assertEqual(normalize_brevo_api_key("Bearer xkeysib-abc"), "xkeysib-abc")
+
+        smtp_check = verify_brevo_account("xsmtpsib-badsmtpkey")
+        self.assertFalse(smtp_check["ok"])
+        self.assertEqual(smtp_check["code"], "smtp_key_not_api_key")
+        self.assertIn("API Keys", smtp_check["error"])
+
+        http_401 = urllib.error.HTTPError(
+            "https://api.brevo.com/v3/account",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"message":"Key not found","code":"unauthorized"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_401):
+            bad_check = verify_brevo_account("xkeysib-invalidtestkey1234567890")
+            self.assertFalse(bad_check["ok"])
+            self.assertEqual(bad_check["code"], "key_not_found")
+            self.assertIn("Key not found", bad_check["error"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "brevo_auth.db"))
+            added = db.add_brevo_accounts([
+                {
+                    "label": "Broken Acct 1",
+                    "sender_name": "Nadeem",
+                    "sender_email": "broken@example.com",
+                    "api_key": "xkeysib-broken-1111",
+                    "daily_limit": 250,
+                },
+                {
+                    "label": "Working Acct 2",
+                    "sender_name": "Nadeem",
+                    "sender_email": "working@example.com",
+                    "api_key": "xkeysib-working-2222",
+                    "daily_limit": 250,
+                },
+            ])
+            self.assertEqual(len(added), 2)
+
+            store = {
+                "id": 10,
+                "domain": "samplebrand.com",
+                "name": "Sample Brand",
+                "url": "https://samplebrand.com",
+                "primary_email": "team@samplebrand.com",
+            }
+
+            def fake_gen(st, cfg):
+                return {"subject": "Quick fix", "body": "Hi team,\n\nBest,\nNadeem"}
+
+            def fake_sender_with_401(acc, to_email, to_name, subj, body):
+                if acc["label"] == "Broken Acct 1":
+                    return {"ok": False, "error": "Brevo HTTP 401: Key not found", "quota_exhausted": False, "auth_error": True}
+                return {"ok": True, "message_id": "msg-ok-2", "error": "", "quota_exhausted": False, "auth_error": False}
+
+            res = send_personalized_email_with_db(db, store, generator_fn=fake_gen, sender_fn=fake_sender_with_401)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["account_label"], "Working Acct 2")
+
+            updated = db.update_brevo_account(
+                added[0]["id"],
+                label="Fixed Acct 1",
+                api_key=' "api-key: xkeysib-fixed-1111" ',
+            )
+            self.assertIsNotNone(updated)
+            self.assertEqual(updated["label"], "Fixed Acct 1")
+            full_acct = db.get_brevo_account(added[0]["id"], include_secret=True)
+            self.assertEqual(full_acct["api_key"], "xkeysib-fixed-1111")
+
+    def test_commoncrawl_discovery_index_failover_and_noise_filter(self):
+        import urllib.error
+        from unittest import mock
+
+        seen_urls = []
+        cdx_payload = "\n".join([
+            '{"url": "https://myshopify.com/admin/oauth"}',
+            '{"url": "https://demo-sandbox.myshopify.com/collections/all"}',
+            '{"url": "https://oak-and-loom.myshopify.com/robots.txt"}',
+            '{"url": "https://cedar-goods.myshopify.com/collections/all"}',
+        ])
+
+        def fake_fetch(url, **kwargs):
+            seen_urls.append(url)
+            if "showNumPages=true" in url:
+                return 200, url, '{"pages": 25}'
+            if "CC-MAIN-2026-47-index" in url:
+                raise urllib.error.HTTPError(url, 504, "Gateway Timeout", {}, None)
+            return 200, url, cdx_payload
+
+        with (
+            mock.patch("hunter_engine._get_commoncrawl_indexes", return_value=[
+                "https://index.commoncrawl.org/CC-MAIN-2026-47-index",
+                "https://index.commoncrawl.org/CC-MAIN-2026-43-index",
+            ]),
+            mock.patch("hunter_engine._COMMONCRAWL_PAGES_CACHE", {}),
+            mock.patch("hunter_engine.fetch_url", side_effect=fake_fetch),
+        ):
+            hosts = discover_commoncrawl_shopify_hosts(index_idx=0, block_page=40, limit=30)
+
+        self.assertEqual(hosts, ["https://oak-and-loom.myshopify.com", "https://cedar-goods.myshopify.com"])
+        self.assertTrue(any("CC-MAIN-2026-43-index" in u for u in seen_urls))
+        self.assertFalse(any("filter=status:200" in u for u in seen_urls))
+
+    def test_continuous_hunt_stop_and_restart_with_exhausted_directory_recovers_via_commoncrawl(self):
+        from unittest import mock
+        from hunter_engine import ALL_TYPE_FALLBACK_POOL, StoreScanResult, run_continuous_google_hunt
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "restart_hunt.db"))
+            # Simulate Run 1 already having scanned every store in ALL_TYPE_FALLBACK_POOL
+            for dom in ALL_TYPE_FALLBACK_POOL:
+                db.upsert_store(StoreScanResult(
+                    domain=dom,
+                    name=dom,
+                    url=f"https://{dom}",
+                    is_shopify=True,
+                    status="No Sold-Out Items",
+                ))
+
+            cc_calls = {"count": 0}
+
+            def fake_cc(index_idx=0, block_page=0, limit=45, stop_event=None):
+                cc_calls["count"] += 1
+                if cc_calls["count"] == 1:
+                    return []
+                return [
+                    "https://indie-ceramics-1.myshopify.com",
+                    "https://indie-roasters-2.myshopify.com",
+                ]
+
+            def fake_scan(target, max_products=1000, timeout=12, discovery_source=""):
+                dom = target.replace("https://", "").split("/")[0]
+                return StoreScanResult(
+                    domain=dom,
+                    name=dom,
+                    url=f"https://{dom}",
+                    is_shopify=True,
+                    orderable_count=8,
+                    zero_stock_count=2,
+                    has_mixed_stock=True,
+                    status="Mixed Stock Match",
+                    discovery_source=discovery_source,
+                    primary_email=f"hi@{dom}",
+                    all_emails=[f"hi@{dom}"],
+                )
+
+            stop_ev = threading.Event()
+            events = []
+
+            def on_evt(evt):
+                events.append(evt)
+                if sum(1 for e in events if e.get("event") == "store_scanned") >= 2:
+                    stop_ev.set()
+
+            with (
+                mock.patch("hunter_engine.google_search_dork", return_value={
+                    "urls": [],
+                    "source": "Google Search",
+                    "rate_limited": True,
+                    "cooldown_remaining": 45,
+                    "error": "Google HTTP 429 cooldown",
+                }),
+                mock.patch("hunter_engine.discover_commoncrawl_shopify_hosts", side_effect=fake_cc),
+                mock.patch("hunter_engine.scan_shopify_store", side_effect=fake_scan),
+            ):
+                scanned = run_continuous_google_hunt(
+                    db=db,
+                    stop_event=stop_ev,
+                    concurrency=2,
+                    allow_fallback=True,
+                    rescan_existing=False,
+                    on_event=on_evt,
+                )
+
+            self.assertEqual(scanned, 2)
+            self.assertGreaterEqual(cc_calls["count"], 2)
+            self.assertEqual(sum(1 for e in events if e.get("event") == "idle_wait"), 0)
+            self.assertEqual(events[-1]["event"], "stopped")
+
+    def test_google_enablejs_challenge_detected_as_blocked(self):
+        challenge_html = (
+            '<!DOCTYPE html><html><body><noscript>'
+            '<meta content="0;url=/httpservice/retry/enablejs?sei=abc" http-equiv="refresh">'
+            '<div>Please click <a href="/httpservice/retry/enablejs?sei=abc">here</a> '
+            'if you are not redirected within a few seconds.</div></noscript></body></html>'
+        )
+        urls, blocked = parse_google_search_html(challenge_html)
+        self.assertTrue(blocked)
+        self.assertEqual(urls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

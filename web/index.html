@@ -173,7 +173,7 @@
                 <div class="field"><label for="dailyScheduleTime">Run time (server local time)</label><input id="dailyScheduleTime" type="time" value="12:00" /></div>
                 <label class="check-option schedule-enable-option"><input id="dailyScheduleEnabled" type="checkbox" /><span class="custom-check"></span><span><strong>Enable daily scheduled auto-send</strong><small>Runs unattended; individual drafts are not reviewed first.</small></span></label>
               </div>
-              <p class="field-hint">The app must be running at the scheduled time. It refreshes Brevo API credits first, then observes the app-side daily cap and any API-reported limit. It uses the active sender only unless multi-account failover is enabled. Scheduled sending is off by default.</p>
+              <p class="field-hint">The app must be running at the scheduled time. Before starting discovery, it refreshes every enabled sender and requires each one to report positive API credits; zero or unknown credits block the run. It then observes app-side caps and uses other senders only if multi-account failover is enabled. Scheduled sending is off by default.</p>
               <div id="dailyScheduleStatus" class="schedule-status" role="status">Daily schedule is disabled.</div>
             </div>
             <div class="settings-subsection">

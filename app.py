@@ -103,10 +103,45 @@ def _start_daily_scheduled_hunt() -> None:
     settings = DB.get_outreach_settings()
     if DAILY_SCHEDULER_STOP.is_set() or not settings.get("daily_schedule_enabled"):
         return
-    if not refresh.get("results"):
+    refresh_results = refresh.get("results") or []
+    if not refresh_results:
         DB.update_daily_schedule_result(
             "blocked",
             str(refresh.get("error") or "Could not refresh Brevo account limits."),
+            mark_started=True,
+        )
+        return
+
+    refreshed_by_id = {int(result.get("id") or 0): result for result in refresh_results}
+    enabled_accounts = [account for account in DB.list_brevo_accounts() if account.get("enabled")]
+    refresh_failures: List[str] = []
+    missing_credit_accounts: List[str] = []
+    empty_credit_accounts: List[str] = []
+    for enabled_account in enabled_accounts:
+        account_id = int(enabled_account["id"])
+        label = str(enabled_account.get("label") or f"Brevo account {account_id}")
+        refresh_result = refreshed_by_id.get(account_id)
+        if not refresh_result or not refresh_result.get("ok") or enabled_account.get("api_quota_error"):
+            refresh_failures.append(label)
+            continue
+        credits = enabled_account.get("api_credits_remaining")
+        if credits is None:
+            missing_credit_accounts.append(label)
+        elif int(credits) <= 0:
+            empty_credit_accounts.append(label)
+
+    if refresh_failures or missing_credit_accounts or empty_credit_accounts:
+        details: List[str] = []
+        if refresh_failures:
+            details.append("quota refresh failed: " + ", ".join(refresh_failures))
+        if missing_credit_accounts:
+            details.append("API credits were not reported: " + ", ".join(missing_credit_accounts))
+        if empty_credit_accounts:
+            details.append("zero API credits: " + ", ".join(empty_credit_accounts))
+        status = "limit_reached" if empty_credit_accounts and not (refresh_failures or missing_credit_accounts) else "blocked"
+        DB.update_daily_schedule_result(
+            status,
+            "Daily run not started because every enabled Brevo sender must have fresh, positive API credits (" + "; ".join(details) + ").",
             mark_started=True,
         )
         return

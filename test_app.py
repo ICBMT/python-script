@@ -153,6 +153,79 @@ class LocalAppApiTests(unittest.TestCase):
         self.assertEqual(valid_response.status, 200)
         self.assertTrue(json.loads(valid_raw.decode("utf-8"))["settings"]["daily_schedule_enabled"])
 
+    def test_scheduled_run_blocks_before_discovery_if_any_enabled_sender_has_zero_credits(self):
+        app.DB.save_gemini_config(api_key="AIzaSy-schedule-zero-credit-key-123456", model="gemini-2.5-flash")
+        accounts = app.DB.add_brevo_accounts([
+            {"label": "Funded sender", "sender_name": "A", "sender_email": "a@example.com", "api_key": "xkeysib-funded-sender-123456", "daily_limit": 250},
+            {"label": "Empty sender", "sender_name": "B", "sender_email": "b@example.com", "api_key": "xkeysib-empty-sender-123456", "daily_limit": 250},
+        ])
+        app.DB.update_outreach_settings({"daily_schedule_enabled": True, "multi_account_auto_switch": True})
+
+        def refresh_with_one_empty_sender(db):
+            db.update_brevo_api_quota(accounts[0]["id"], credits_remaining=7, credits_type="email")
+            db.update_brevo_api_quota(accounts[1]["id"], credits_remaining=0, credits_type="email")
+            return {"ok": True, "results": [{"id": item["id"], "ok": True} for item in accounts]}
+
+        jobs = {}
+        stop_events = {}
+        app.DAILY_SCHEDULER_STOP.clear()
+        with (
+            mock.patch.object(app, "JOBS", jobs),
+            mock.patch.object(app, "STOP_EVENTS", stop_events),
+            mock.patch.object(app, "refresh_brevo_account_quotas", side_effect=refresh_with_one_empty_sender) as refresh,
+            mock.patch.object(app.threading, "Thread") as thread_type,
+        ):
+            app._start_daily_scheduled_hunt()
+
+        refresh.assert_called_once_with(app.DB)
+        thread_type.assert_not_called()
+        self.assertEqual(jobs, {})
+        settings = app.DB.get_outreach_settings()
+        self.assertEqual(settings["daily_schedule_last_status"], "limit_reached")
+        self.assertIn("zero API credits", settings["daily_schedule_last_message"])
+        self.assertIn("not started", settings["daily_schedule_last_message"])
+
+    def test_scheduled_run_starts_discovery_with_auto_send_after_positive_credit_preflight(self):
+        app.DB.save_gemini_config(api_key="AIzaSy-schedule-positive-credit-key-123456", model="gemini-2.5-flash")
+        account = app.DB.add_brevo_accounts([{
+            "label": "Funded sender",
+            "sender_name": "A",
+            "sender_email": "a@example.com",
+            "api_key": "xkeysib-funded-schedule-123456",
+            "daily_limit": 250,
+        }])[0]
+        app.DB.update_outreach_settings({"daily_schedule_enabled": True})
+
+        def refresh_with_credits(db):
+            db.update_brevo_api_quota(account["id"], credits_remaining=7, credits_type="email")
+            return {"ok": True, "results": [{"id": account["id"], "ok": True}]}
+
+        jobs = {}
+        stop_events = {}
+        original_job_id = app.SCHEDULED_JOB_ID
+        app.DAILY_SCHEDULER_STOP.clear()
+        try:
+            with (
+                mock.patch.object(app, "JOBS", jobs),
+                mock.patch.object(app, "STOP_EVENTS", stop_events),
+                mock.patch.object(app, "refresh_brevo_account_quotas", side_effect=refresh_with_credits),
+                mock.patch.object(app.threading, "Thread") as thread_type,
+            ):
+                app._start_daily_scheduled_hunt()
+                thread_type.assert_called_once()
+                thread_type.return_value.start.assert_called_once_with()
+                thread_args = thread_type.call_args.kwargs["args"]
+                payload = thread_args[1]
+                self.assertIs(thread_type.call_args.kwargs["target"], app._launch_hunt_job)
+                self.assertEqual(payload["mode"], "google-continuous")
+                self.assertTrue(payload["autoSend"])
+                self.assertTrue(payload["scheduled"])
+                self.assertTrue(payload["requireFreshQuota"])
+                self.assertEqual(len(jobs), 1)
+        finally:
+            app.SCHEDULED_JOB_ID = original_job_id
+            app.DAILY_SCHEDULER_STOP.clear()
+
     def test_scheduled_job_uses_saved_leads_before_discovery_and_stops_at_quota(self):
         job_id = "scheduled-lead-test"
         lead_one = {"id": 1, "has_mixed_stock": True, "primary_email": "one@example.com", "outreach_status": ""}

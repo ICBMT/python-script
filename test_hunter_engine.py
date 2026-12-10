@@ -1,3 +1,4 @@
+import datetime
 import os
 import sqlite3
 import tempfile
@@ -31,6 +32,7 @@ from hunter_engine import (
     send_brevo_email,
     parse_bulk_brevo_accounts,
     parse_google_search_html,
+    refresh_brevo_account_quotas,
     parse_retry_after,
     run_continuous_google_hunt,
     scan_shopify_store,
@@ -365,6 +367,18 @@ class HunterEngineTests(unittest.TestCase):
         limiter.record_success()
         self.assertEqual(limiter.consecutive_429, 0)
 
+    def test_daily_schedule_defaults_off_and_validates_local_time(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "schedule.db"))
+            settings = db.get_outreach_settings()
+            self.assertFalse(settings["daily_schedule_enabled"])
+            self.assertEqual(settings["daily_schedule_time"], "12:00")
+            saved = db.update_outreach_settings({"daily_schedule_enabled": True, "daily_schedule_time": "13:45"})
+            self.assertTrue(saved["daily_schedule_enabled"])
+            self.assertEqual(saved["daily_schedule_time"], "13:45")
+            with self.assertRaises(ValueError):
+                db.update_outreach_settings({"daily_schedule_time": "25:10"})
+
     def test_legacy_outreach_settings_disable_auto_switch_on_upgrade(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "legacy.db")
@@ -489,6 +503,123 @@ class HunterEngineTests(unittest.TestCase):
 
             db.update_outreach_settings({"per_account_limit": 180})
             self.assertEqual([account["daily_limit"] for account in db.list_brevo_accounts()], [180, 180])
+
+    def test_brevo_api_quota_refresh_and_cross_account_daily_send_caps(self):
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "api-quota.db"))
+            accounts = db.add_brevo_accounts([
+                {"label": "Credit A", "sender_name": "A", "sender_email": "a@example.com", "api_key": "xkeysib-credit-a-1111", "daily_limit": 250},
+                {"label": "Credit B", "sender_name": "B", "sender_email": "b@example.com", "api_key": "xkeysib-credit-b-2222", "daily_limit": 250},
+            ])
+            self.assertEqual(len(accounts), 2)
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def read(self):
+                    return json.dumps({"email": "owner@example.com", "plan": [{"credits": 2, "creditsType": "email", "dailyLimit": 3}]}).encode()
+
+            with mock.patch("urllib.request.urlopen", side_effect=lambda *_args, **_kwargs: FakeResponse()):
+                refreshed = refresh_brevo_account_quotas(db)
+            self.assertTrue(refreshed["ok"])
+            self.assertEqual(len(refreshed["results"]), 2)
+            for account in refreshed["accounts"]:
+                self.assertEqual(account["api_credits_remaining"], 2)
+                self.assertEqual(account["api_credits_type"], "email")
+                self.assertEqual(account["api_daily_limit"], 3)
+                self.assertTrue(account["api_quota_checked_at"])
+
+            db.update_outreach_settings({"multi_account_auto_switch": True})
+            store = {"id": 1, "domain": "sample.example", "name": "Sample", "url": "https://sample.example"}
+
+            def fake_gen(_store, _settings):
+                return {"subject": "A note", "body": "Hello"}
+
+            def fake_send(account, *_args):
+                return {"ok": True, "message_id": f"msg-{account['id']}"}
+
+            first = send_personalized_email_with_db(
+                db, {**store, "primary_email": "one@shop.example"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            second = send_personalized_email_with_db(
+                db, {**store, "primary_email": "two@shop.example"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            third = send_personalized_email_with_db(
+                db, {**store, "primary_email": "three@shop.example"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertEqual(first["account_label"], "Credit A")
+            self.assertEqual(second["account_label"], "Credit A")
+            self.assertEqual(third["account_label"], "Credit B")
+            listed = db.list_brevo_accounts()
+            self.assertEqual(listed[0]["api_credits_remaining"], 0)
+            self.assertEqual(listed[0]["sent_count"], 2)
+            self.assertEqual(listed[1]["api_credits_remaining"], 1)
+            self.assertEqual(listed[1]["sent_count"], 1)
+
+    def test_sender_rows_with_the_same_brevo_key_share_one_api_credit_balance(self):
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "shared-account-quota.db"))
+            accounts = db.add_brevo_accounts([
+                {"label": "Shared A", "sender_name": "A", "sender_email": "a@example.com", "api_key": "xkeysib-shared-account-1234", "daily_limit": 250},
+                {"label": "Shared B", "sender_name": "B", "sender_email": "b@example.com", "api_key": "xkeysib-shared-account-1234", "daily_limit": 250},
+            ])
+            self.assertEqual(len(accounts), 2)
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def read(self):
+                    return json.dumps({"plan": [{"credits": 1, "creditsType": "email"}]}).encode()
+
+            with mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+                refresh_brevo_account_quotas(db)
+            self.assertEqual([row["api_credits_remaining"] for row in db.list_brevo_accounts()], [1, 1])
+            db.update_outreach_settings({"multi_account_auto_switch": True})
+
+            def fake_gen(_store, _settings):
+                return {"subject": "A note", "body": "Hello"}
+
+            def fake_send(_account, *_args):
+                return {"ok": True, "message_id": "msg-shared"}
+
+            store = {"id": 1, "domain": "shared.example", "name": "Shared", "url": "https://shared.example"}
+            sent = send_personalized_email_with_db(
+                db, {**store, "primary_email": "first@shared.example"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            blocked = send_personalized_email_with_db(
+                db, {**store, "primary_email": "second@shared.example"}, generator_fn=fake_gen, sender_fn=fake_send
+            )
+            self.assertTrue(sent["ok"])
+            self.assertFalse(blocked["ok"])
+            self.assertTrue(blocked["stopped_due_to_limit"])
+            self.assertEqual([row["api_credits_remaining"] for row in db.list_brevo_accounts()], [0, 0])
+
+    def test_brevo_daily_counter_rolls_over_in_local_time(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "daily-count.db")
+            db = HunterDatabase(db_path)
+            account = db.add_brevo_accounts([
+                {"label": "Daily", "sender_name": "Daily", "sender_email": "daily@example.com", "api_key": "xkeysib-daily-1111", "daily_limit": 5},
+            ])[0]
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE brevo_accounts SET sent_count = 4, sent_count_date = '2000-01-01' WHERE id = ?", (account["id"],))
+            refreshed = db.list_brevo_accounts()[0]
+            self.assertEqual(refreshed["sent_count"], 0)
+            self.assertEqual(refreshed["sent_count_date"], datetime.date.today().isoformat())
 
     def test_brevo_key_normalization_verify_update_and_auth_failover(self):
         import io
@@ -751,6 +882,66 @@ class HunterEngineTests(unittest.TestCase):
         self.assertEqual(hosts, ["https://oak-and-loom.myshopify.com", "https://cedar-goods.myshopify.com"])
         self.assertTrue(any("CC-MAIN-2026-43-index" in u for u in seen_urls))
         self.assertFalse(any("filter=status:200" in u for u in seen_urls))
+
+    def test_continuous_auto_send_stops_immediately_after_the_last_available_quota_is_used(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "quota_stop.db"))
+            stop_event = threading.Event()
+            events = []
+
+            def fake_scan(target, max_products=1000, timeout=12, discovery_source=""):
+                return StoreScanResult(
+                    domain="mix.example",
+                    name="Mix Example",
+                    url="https://mix.example",
+                    is_shopify=True,
+                    orderable_count=8,
+                    zero_stock_count=2,
+                    has_mixed_stock=True,
+                    status="Mixed Stock Match",
+                    discovery_source=discovery_source,
+                    primary_email="hello@mix.example",
+                    all_emails=["hello@mix.example"],
+                )
+
+            with (
+                mock.patch("hunter_engine.google_search_dork", return_value={
+                    "urls": ["https://mix.example"],
+                    "source": "Google Search",
+                    "rate_limited": False,
+                    "cooldown_remaining": 0,
+                    "error": "",
+                }),
+                mock.patch("hunter_engine.scan_shopify_store", side_effect=fake_scan),
+                mock.patch("hunter_engine.send_personalized_email_with_db", return_value={
+                    "ok": True,
+                    "recipient_email": "hello@mix.example",
+                    "account_label": "Primary",
+                    "sent_count": 1,
+                    "daily_limit": 1,
+                }),
+                mock.patch.object(db, "select_available_brevo_account", return_value=(None, "All sender limits exhausted.")) as select,
+            ):
+                scanned = run_continuous_google_hunt(
+                    db=db,
+                    stop_event=stop_event,
+                    concurrency=1,
+                    allow_fallback=False,
+                    rescan_existing=True,
+                    auto_send=True,
+                    on_event=events.append,
+                    require_fresh_quota=True,
+                    stop_on_quota=True,
+                )
+
+            self.assertEqual(scanned, 1)
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(events[-1]["event"], "stopped")
+            limit_event = next(event for event in events if event.get("event") == "email_limit_reached")
+            self.assertEqual(limit_event["message"], "All sender limits exhausted.")
+            select.assert_called_once_with(auto_switch=False, require_fresh_quota=True)
 
     def test_continuous_hunt_stop_and_restart_with_exhausted_directory_recovers_via_commoncrawl(self):
         from unittest import mock

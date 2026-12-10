@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import tempfile
@@ -68,6 +69,8 @@ class LocalAppApiTests(unittest.TestCase):
         self.assertTrue(state["gemini"]["configured"])
         self.assertEqual(state["settings"]["per_account_limit"], 250)
         self.assertFalse(state["settings"]["multi_account_auto_switch"])
+        self.assertFalse(state["settings"]["daily_schedule_enabled"])
+        self.assertEqual(state["settings"]["daily_schedule_time"], "12:00")
         self.assertNotIn(secret, raw_state.decode("utf-8"))
         self.assertNotIn("api_key", state["gemini"])
 
@@ -120,6 +123,103 @@ class LocalAppApiTests(unittest.TestCase):
         self.assertEqual(delete_response.status, 200)
         self.assertTrue(json.loads(deleted.decode("utf-8"))["removed"])
         self.assertFalse(app.DB.is_email_suppressed("no-thanks@example.com"))
+
+    def test_daily_schedule_requires_providers_and_accepts_a_valid_noon_time(self):
+        response, raw = self.request("/api/outreach/settings", method="POST", payload={
+            "daily_schedule_enabled": True,
+            "daily_schedule_time": "12:00",
+        })
+        self.assertEqual(response.status, 400)
+        self.assertIn(b"Configure Gemini", raw)
+
+        app.DB.save_gemini_config(api_key="AIzaSy-scheduler-test-key-123456789", model="gemini-2.5-flash")
+        app.DB.add_brevo_accounts([{
+            "label": "Schedule sender",
+            "sender_name": "Sender",
+            "sender_email": "sender@example.com",
+            "api_key": "xkeysib-scheduler-test-123456",
+            "daily_limit": 250,
+        }])
+        invalid_response, _invalid_raw = self.request("/api/outreach/settings", method="POST", payload={
+            "daily_schedule_enabled": True,
+            "daily_schedule_time": "25:00",
+        })
+        self.assertEqual(invalid_response.status, 400)
+
+        valid_response, valid_raw = self.request("/api/outreach/settings", method="POST", payload={
+            "daily_schedule_enabled": True,
+            "daily_schedule_time": "12:00",
+        })
+        self.assertEqual(valid_response.status, 200)
+        self.assertTrue(json.loads(valid_raw.decode("utf-8"))["settings"]["daily_schedule_enabled"])
+
+    def test_scheduled_job_uses_saved_leads_before_discovery_and_stops_at_quota(self):
+        job_id = "scheduled-lead-test"
+        lead_one = {"id": 1, "has_mixed_stock": True, "primary_email": "one@example.com", "outreach_status": ""}
+        lead_two = {"id": 2, "has_mixed_stock": True, "primary_email": "two@example.com", "outreach_status": ""}
+        already_sent = {"id": 3, "has_mixed_stock": True, "primary_email": "sent@example.com", "outreach_status": "sent"}
+        not_mixed = {"id": 4, "has_mixed_stock": False, "primary_email": "other@example.com", "outreach_status": ""}
+        stop_event = threading.Event()
+        with app.JOBS_LOCK:
+            app.JOBS[job_id] = {"id": job_id, "done": False, "emailsSent": 0}
+        try:
+            with (
+                mock.patch.object(app.DB, "list_stores", return_value=[lead_one, lead_two, already_sent, not_mixed]),
+                mock.patch.object(app.DB, "select_available_brevo_account", return_value=({"id": 1, "label": "Primary"}, "")),
+                mock.patch.object(
+                    app, "send_personalized_email_with_db",
+                    side_effect=[
+                        {"ok": True, "account_label": "Primary"},
+                        {"ok": False, "stopped_due_to_limit": True, "status": "limit_reached", "error": "API credits exhausted"},
+                    ],
+                ) as send,
+            ):
+                should_continue = app._send_saved_scheduled_leads(job_id, stop_event)
+            self.assertFalse(should_continue)
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(send.call_count, 2)
+            for call in send.call_args_list:
+                self.assertTrue(call.kwargs["require_fresh_quota"])
+            with app.JOBS_LOCK:
+                self.assertEqual(app.JOBS[job_id]["emailsSent"], 1)
+                self.assertEqual(app.JOBS[job_id]["schedule_status"], "limit_reached")
+        finally:
+            with app.JOBS_LOCK:
+                app.JOBS.pop(job_id, None)
+
+    def test_scheduled_job_stops_when_the_last_successful_send_uses_the_remaining_quota(self):
+        job_id = "scheduled-quota-finish-test"
+        lead = {"id": 7, "has_mixed_stock": True, "primary_email": "last@example.com", "outreach_status": ""}
+        stop_event = threading.Event()
+        with app.JOBS_LOCK:
+            app.JOBS[job_id] = {"id": job_id, "done": False, "emailsSent": 0}
+        try:
+            with (
+                mock.patch.object(app.DB, "list_stores", return_value=[lead]),
+                mock.patch.object(app.DB, "select_available_brevo_account", return_value=(None, "All sender limits exhausted.")) as select,
+                mock.patch.object(app, "send_personalized_email_with_db", return_value={"ok": True, "account_label": "Primary"}) as send,
+            ):
+                should_continue = app._send_saved_scheduled_leads(job_id, stop_event)
+            self.assertFalse(should_continue)
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(send.call_count, 1)
+            select.assert_called_once_with(
+                auto_switch=bool(app.DB.get_outreach_settings().get("multi_account_auto_switch")),
+                require_fresh_quota=True,
+            )
+            with app.JOBS_LOCK:
+                self.assertEqual(app.JOBS[job_id]["emailsSent"], 1)
+                self.assertEqual(app.JOBS[job_id]["schedule_status"], "limit_reached")
+                self.assertEqual(app.JOBS[job_id]["message"], "All sender limits exhausted.")
+        finally:
+            with app.JOBS_LOCK:
+                app.JOBS.pop(job_id, None)
+
+    def test_daily_scheduler_uses_local_wall_clock_and_skips_past_slots(self):
+        now = datetime.datetime(2026, 12, 10, 11, 59, 30)
+        self.assertEqual(app.next_daily_run(now, "12:00"), datetime.datetime(2026, 12, 10, 12, 0))
+        after_noon = datetime.datetime(2026, 12, 10, 12, 0, 1)
+        self.assertEqual(app.next_daily_run(after_noon, "12:00"), datetime.datetime(2026, 12, 11, 12, 0))
 
 
 if __name__ == "__main__":

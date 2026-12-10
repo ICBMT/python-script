@@ -10,6 +10,7 @@ import concurrent.futures
 import csv
 import datetime
 import email.utils
+import functools
 import gzip
 import html
 import http.client
@@ -2192,6 +2193,7 @@ class HunterDatabase:
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._lock = threading.Lock()
+        self._outreach_lock = threading.Lock()
         self._init_schema()
         # The local SQLite file contains provider credentials; keep it private on POSIX systems.
         try:
@@ -2260,13 +2262,30 @@ class HunterDatabase:
                     sender_name TEXT NOT NULL,
                     sender_email TEXT NOT NULL,
                     sent_count INTEGER NOT NULL DEFAULT 0,
+                    sent_count_date TEXT NOT NULL DEFAULT '',
                     daily_limit INTEGER NOT NULL DEFAULT 250,
+                    api_credits_remaining INTEGER,
+                    api_credits_type TEXT NOT NULL DEFAULT '',
+                    api_daily_limit INTEGER,
+                    api_quota_checked_at TEXT NOT NULL DEFAULT '',
+                    api_quota_error TEXT NOT NULL DEFAULT '',
                     is_active INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            brevo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(brevo_accounts)").fetchall()}
+            for col_name, col_sql in (
+                ("sent_count_date", "TEXT NOT NULL DEFAULT ''"),
+                ("api_credits_remaining", "INTEGER"),
+                ("api_credits_type", "TEXT NOT NULL DEFAULT ''"),
+                ("api_daily_limit", "INTEGER"),
+                ("api_quota_checked_at", "TEXT NOT NULL DEFAULT ''"),
+                ("api_quota_error", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in brevo_cols:
+                    conn.execute(f"ALTER TABLE brevo_accounts ADD COLUMN {col_name} {col_sql}")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outreach_settings (
@@ -2281,7 +2300,12 @@ class HunterDatabase:
                     gemini_api_key TEXT NOT NULL DEFAULT '',
                     gemini_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
                     reply_to_email TEXT NOT NULL DEFAULT '',
-                    business_address TEXT NOT NULL DEFAULT ''
+                    business_address TEXT NOT NULL DEFAULT '',
+                    daily_schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                    daily_schedule_time TEXT NOT NULL DEFAULT '12:00',
+                    daily_schedule_last_run_at TEXT NOT NULL DEFAULT '',
+                    daily_schedule_last_status TEXT NOT NULL DEFAULT '',
+                    daily_schedule_last_message TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -2292,6 +2316,11 @@ class HunterDatabase:
                 ("gemini_model", "TEXT NOT NULL DEFAULT 'gemini-2.5-flash'"),
                 ("reply_to_email", "TEXT NOT NULL DEFAULT ''"),
                 ("business_address", "TEXT NOT NULL DEFAULT ''"),
+                ("daily_schedule_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("daily_schedule_time", "TEXT NOT NULL DEFAULT '12:00'"),
+                ("daily_schedule_last_run_at", "TEXT NOT NULL DEFAULT ''"),
+                ("daily_schedule_last_status", "TEXT NOT NULL DEFAULT ''"),
+                ("daily_schedule_last_message", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in settings_cols:
                     conn.execute(f"ALTER TABLE outreach_settings ADD COLUMN {col_name} {col_sql}")
@@ -2522,6 +2551,11 @@ class HunterDatabase:
                     "gemini_model": "gemini-2.5-flash",
                     "reply_to_email": "",
                     "business_address": "",
+                    "daily_schedule_enabled": False,
+                    "daily_schedule_time": "12:00",
+                    "daily_schedule_last_run_at": "",
+                    "daily_schedule_last_status": "",
+                    "daily_schedule_last_message": "",
                 }
             return {
                 "auto_send_enabled": bool(row["auto_send_enabled"]),
@@ -2534,6 +2568,11 @@ class HunterDatabase:
                 "gemini_model": str(row["gemini_model"] or "gemini-2.5-flash"),
                 "reply_to_email": str(row["reply_to_email"] or ""),
                 "business_address": str(row["business_address"] or ""),
+                "daily_schedule_enabled": bool(row["daily_schedule_enabled"]),
+                "daily_schedule_time": str(row["daily_schedule_time"] or "12:00"),
+                "daily_schedule_last_run_at": str(row["daily_schedule_last_run_at"] or ""),
+                "daily_schedule_last_status": str(row["daily_schedule_last_status"] or ""),
+                "daily_schedule_last_message": str(row["daily_schedule_last_message"] or ""),
             }
 
     def update_outreach_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -2549,9 +2588,16 @@ class HunterDatabase:
             "gemini_model": cur["gemini_model"],
             "reply_to_email": str(patch.get("reply_to_email", cur["reply_to_email"]) or "").strip()[:160],
             "business_address": str(patch.get("business_address", cur["business_address"]) or "").replace("\r", " ").replace("\n", " ").strip()[:240],
+            "daily_schedule_enabled": bool(patch.get("daily_schedule_enabled", cur["daily_schedule_enabled"])),
+            "daily_schedule_time": str(patch.get("daily_schedule_time", cur["daily_schedule_time"]) or "12:00").strip(),
+            "daily_schedule_last_run_at": cur["daily_schedule_last_run_at"],
+            "daily_schedule_last_status": cur["daily_schedule_last_status"],
+            "daily_schedule_last_message": cur["daily_schedule_last_message"],
         }
         if merged["reply_to_email"] and not is_valid_email_address(merged["reply_to_email"]):
             raise ValueError("Reply-to must be a valid email address.")
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", merged["daily_schedule_time"]):
+            raise ValueError("Daily schedule time must use 24-hour HH:MM format.")
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -2564,7 +2610,9 @@ class HunterDatabase:
                     app_name = ?,
                     app_url = ?,
                     reply_to_email = ?,
-                    business_address = ?
+                    business_address = ?,
+                    daily_schedule_enabled = ?,
+                    daily_schedule_time = ?
                 WHERE id = 1
                 """,
                 (
@@ -2577,6 +2625,8 @@ class HunterDatabase:
                     merged["app_url"],
                     merged["reply_to_email"],
                     merged["business_address"],
+                    1 if merged["daily_schedule_enabled"] else 0,
+                    merged["daily_schedule_time"],
                 ),
             )
             if "per_account_limit" in patch:
@@ -2586,6 +2636,28 @@ class HunterDatabase:
                 )
             conn.commit()
         return merged
+
+    def update_daily_schedule_result(
+        self,
+        status: str,
+        message: str,
+        mark_started: bool = False,
+    ) -> Dict[str, Any]:
+        clean_status = str(status or "").strip()[:32]
+        clean_message = str(message or "").replace("\r", " ").replace("\n", " ").strip()[:500]
+        with self._lock, self._connect() as conn:
+            if mark_started:
+                conn.execute(
+                    "UPDATE outreach_settings SET daily_schedule_last_run_at = ?, daily_schedule_last_status = ?, daily_schedule_last_message = ? WHERE id = 1",
+                    (datetime.datetime.now().astimezone().isoformat(timespec="seconds"), clean_status, clean_message),
+                )
+            else:
+                conn.execute(
+                    "UPDATE outreach_settings SET daily_schedule_last_status = ?, daily_schedule_last_message = ? WHERE id = 1",
+                    (clean_status, clean_message),
+                )
+            conn.commit()
+        return self.get_outreach_settings()
 
     def get_gemini_api_key(self) -> str:
         """Return a locally saved key, falling back to GEMINI_API_KEY from the environment."""
@@ -2649,7 +2721,13 @@ class HunterDatabase:
             "sender_name": str(row["sender_name"]),
             "sender_email": str(row["sender_email"]),
             "sent_count": int(row["sent_count"]),
+            "sent_count_date": str(row["sent_count_date"] or ""),
             "daily_limit": int(row["daily_limit"]),
+            "api_credits_remaining": int(row["api_credits_remaining"]) if row["api_credits_remaining"] is not None else None,
+            "api_credits_type": str(row["api_credits_type"] or ""),
+            "api_daily_limit": int(row["api_daily_limit"]) if row["api_daily_limit"] is not None else None,
+            "api_quota_checked_at": str(row["api_quota_checked_at"] or ""),
+            "api_quota_error": str(row["api_quota_error"] or ""),
             "is_active": bool(row["is_active"]),
             "enabled": bool(row["enabled"]),
             "created_at": str(row["created_at"]),
@@ -2658,10 +2736,52 @@ class HunterDatabase:
             d["api_key"] = str(row["api_key"])
         return d
 
+    def _rollover_daily_counts(self) -> None:
+        today = datetime.date.today().isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE brevo_accounts SET sent_count = 0, sent_count_date = ? WHERE sent_count_date <> ? OR sent_count_date IS NULL",
+                (today, today),
+            )
+            conn.commit()
+
     def list_brevo_accounts(self) -> List[Dict[str, Any]]:
+        self._rollover_daily_counts()
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM brevo_accounts ORDER BY id ASC").fetchall()
             return [self._brevo_row_to_dict(r, include_secret=False) for r in rows]
+
+    def update_brevo_api_quota(
+        self,
+        account_id: int,
+        credits_remaining: Optional[int] = None,
+        credits_type: str = "",
+        api_daily_limit: Optional[int] = None,
+        error: str = "",
+        checked_at: Optional[str] = None,
+    ) -> bool:
+        checked = checked_at or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        clean_error = str(error or "").replace("\r", " ").replace("\n", " ").strip()[:500]
+        with self._lock, self._connect() as conn:
+            account = conn.execute("SELECT api_key FROM brevo_accounts WHERE id = ?", (account_id,)).fetchone()
+            if not account:
+                return False
+            api_key = str(account["api_key"])
+            if clean_error:
+                cur = conn.execute(
+                    "UPDATE brevo_accounts SET api_quota_checked_at = ?, api_quota_error = ? WHERE api_key = ?",
+                    (checked, clean_error, api_key),
+                )
+            else:
+                credits = None if credits_remaining is None else max(0, int(credits_remaining))
+                daily_limit = None if api_daily_limit is None else max(0, int(api_daily_limit))
+                clean_credits_type = str(credits_type or "").strip()[:80]
+                cur = conn.execute(
+                    "UPDATE brevo_accounts SET api_credits_remaining = ?, api_credits_type = ?, api_daily_limit = ?, api_quota_checked_at = ?, api_quota_error = '' WHERE api_key = ?",
+                    (credits, clean_credits_type, daily_limit, checked, api_key),
+                )
+            conn.commit()
+            return cur.rowcount > 0
 
     def get_brevo_account(self, account_id: int, include_secret: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -2670,6 +2790,7 @@ class HunterDatabase:
 
     def add_brevo_accounts(self, accounts: Sequence[Dict[str, Any]], activate_first: bool = False) -> List[Dict[str, Any]]:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        today = datetime.date.today().isoformat()
         created_ids: List[int] = []
         with self._lock, self._connect() as conn:
             existing_active = conn.execute("SELECT COUNT(*) AS c FROM brevo_accounts WHERE is_active = 1").fetchone()["c"]
@@ -2688,10 +2809,11 @@ class HunterDatabase:
                 cur = conn.execute(
                     """
                     INSERT INTO brevo_accounts (
-                        label, api_key, sender_name, sender_email, sent_count, daily_limit, is_active, enabled, created_at
-                    ) VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)
+                        label, api_key, sender_name, sender_email, sent_count, sent_count_date,
+                        daily_limit, is_active, enabled, created_at
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?)
                     """,
-                    (label[:80], api_key, sender_name[:80], sender_email[:160], daily_limit, make_active, now_iso),
+                    (label[:80], api_key, sender_name[:80], sender_email[:160], today, daily_limit, make_active, now_iso),
                 )
                 if cur.lastrowid:
                     created_ids.append(int(cur.lastrowid))
@@ -2738,8 +2860,12 @@ class HunterDatabase:
             return True
 
     def reset_brevo_account_count(self, account_id: int) -> bool:
+        today = datetime.date.today().isoformat()
         with self._lock, self._connect() as conn:
-            cur = conn.execute("UPDATE brevo_accounts SET sent_count = 0 WHERE id = ?", (account_id,))
+            cur = conn.execute(
+                "UPDATE brevo_accounts SET sent_count = 0, sent_count_date = ? WHERE id = ?",
+                (today, account_id),
+            )
             conn.commit()
             return cur.rowcount > 0
 
@@ -2758,34 +2884,63 @@ class HunterDatabase:
         self,
         auto_switch: bool = True,
         exclude_ids: Optional[Set[int]] = None,
+        require_fresh_quota: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], str]:
+        self._rollover_daily_counts()
         excluded = exclude_ids or set()
+
+        def account_available(row: sqlite3.Row) -> bool:
+            if require_fresh_quota and (not row["api_quota_checked_at"] or row["api_quota_error"]):
+                return False
+            app_limit = int(row["daily_limit"])
+            api_daily_limit = row["api_daily_limit"]
+            effective_limit = min(app_limit, int(api_daily_limit)) if api_daily_limit is not None else app_limit
+            if int(row["sent_count"]) >= effective_limit:
+                return False
+            credits = row["api_credits_remaining"]
+            return credits is None or int(credits) > 0
+
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM brevo_accounts WHERE enabled = 1 ORDER BY is_active DESC, id ASC").fetchall()
-            rows = [r for r in rows if int(r["id"]) not in excluded]
+            rows = [row for row in rows if int(row["id"]) not in excluded]
             if not rows:
-                return None, "No Brevo accounts configured. Add a Brevo account in Brevo Setup."
-            active_row = next((r for r in rows if int(r["is_active"]) == 1), rows[0])
-            if int(active_row["sent_count"]) < int(active_row["daily_limit"]):
+                return None, "No enabled Brevo accounts are configured. Add or enable an account in Settings."
+            active_row = next((row for row in rows if int(row["is_active"]) == 1), rows[0])
+            if account_available(active_row):
                 if int(active_row["is_active"]) != 1:
                     conn.execute("UPDATE brevo_accounts SET is_active = 0")
                     conn.execute("UPDATE brevo_accounts SET is_active = 1 WHERE id = ?", (int(active_row["id"]),))
                     conn.commit()
                 return self._brevo_row_to_dict(active_row, include_secret=True), ""
+
             if not auto_switch:
+                if require_fresh_quota and active_row["api_quota_error"]:
+                    return None, f"Could not refresh Brevo quota for '{active_row['label']}': {active_row['api_quota_error']}"
+                if require_fresh_quota and not active_row["api_quota_checked_at"]:
+                    return None, f"Brevo quota for '{active_row['label']}' has not been checked yet. Refresh account limits first."
+                if active_row["api_credits_remaining"] is not None and int(active_row["api_credits_remaining"]) <= 0:
+                    return None, f"Brevo API reports no remaining credits for '{active_row['label']}'."
+                app_limit = int(active_row["daily_limit"])
+                api_daily_limit = active_row["api_daily_limit"]
+                effective_limit = min(app_limit, int(api_daily_limit)) if api_daily_limit is not None else app_limit
                 return None, (
-                    f"Brevo account '{active_row['label']}' reached its {active_row['daily_limit']}-email limit. "
+                    f"Brevo account '{active_row['label']}' reached its {effective_limit}-email daily limit. "
                     "Switch accounts or enable Auto-Switch."
                 )
-            for cand in sorted(rows, key=lambda r: int(r["id"])):
-                if int(cand["sent_count"]) < int(cand["daily_limit"]):
+
+            for candidate in sorted(rows, key=lambda row: int(row["id"])):
+                if account_available(candidate):
                     conn.execute("UPDATE brevo_accounts SET is_active = 0")
-                    conn.execute("UPDATE brevo_accounts SET is_active = 1 WHERE id = ?", (int(cand["id"]),))
+                    conn.execute("UPDATE brevo_accounts SET is_active = 1 WHERE id = ?", (int(candidate["id"]),))
                     conn.commit()
-                    switched = self._brevo_row_to_dict(cand, include_secret=True)
+                    switched = self._brevo_row_to_dict(candidate, include_secret=True)
                     switched["is_active"] = True
                     return switched, f"Switched automatically to '{switched['label']}'"
-            return None, f"All {len(rows)} enabled Brevo account(s) have reached their configured app-side limits. Add an account or reset counters."
+
+            errors = [str(row["api_quota_error"]) for row in rows if row["api_quota_error"]]
+            if require_fresh_quota and errors:
+                return None, f"No enabled sender has a fresh Brevo quota check. {errors[0]}"
+            return None, f"All {len(rows)} enabled Brevo account(s) have reached an app or Brevo API limit."
 
     def is_email_suppressed(self, recipient_email: str) -> bool:
         email_value = normalize_email_address(recipient_email)
@@ -2852,11 +3007,26 @@ class HunterDatabase:
         mark_account_exhausted: bool = False,
     ) -> int:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        today = datetime.date.today().isoformat()
         with self._lock, self._connect() as conn:
             if increment_sent and account_id > 0:
-                conn.execute("UPDATE brevo_accounts SET sent_count = sent_count + 1 WHERE id = ?", (account_id,))
+                conn.execute(
+                    "UPDATE brevo_accounts SET sent_count = CASE WHEN sent_count_date = ? THEN sent_count + 1 ELSE 1 END, sent_count_date = ? WHERE id = ?",
+                    (today, today, account_id),
+                )
+                conn.execute(
+                    "UPDATE brevo_accounts SET api_credits_remaining = CASE WHEN api_credits_remaining IS NULL THEN NULL WHEN api_credits_remaining > 0 THEN api_credits_remaining - 1 ELSE 0 END WHERE api_key = (SELECT api_key FROM brevo_accounts WHERE id = ?)",
+                    (account_id,),
+                )
             if mark_account_exhausted and account_id > 0:
-                conn.execute("UPDATE brevo_accounts SET sent_count = daily_limit WHERE id = ?", (account_id,))
+                conn.execute(
+                    "UPDATE brevo_accounts SET sent_count = daily_limit, sent_count_date = ? WHERE id = ?",
+                    (today, account_id),
+                )
+                conn.execute(
+                    "UPDATE brevo_accounts SET api_credits_remaining = 0 WHERE api_key = (SELECT api_key FROM brevo_accounts WHERE id = ?)",
+                    (account_id,),
+                )
             cur = conn.execute(
                 """
                 INSERT INTO email_outbox (
@@ -2982,8 +3152,13 @@ def normalize_brevo_api_key(raw_key: str) -> str:
     return "".join(s.split())
 
 
-def verify_brevo_account(api_key: str, sender_email: str = "", timeout: int = 12) -> Dict[str, Any]:
-    """Validate a Brevo API v3 key against /v3/account and optionally check verified senders."""
+def verify_brevo_account(
+    api_key: str,
+    sender_email: str = "",
+    timeout: int = 12,
+    check_senders: bool = True,
+) -> Dict[str, Any]:
+    """Validate a Brevo API v3 key and read provider credits; sender validation is optional."""
     key = normalize_brevo_api_key(api_key)
     if not key:
         return {"ok": False, "code": "missing_key", "error": "Brevo API key is empty."}
@@ -3038,40 +3213,67 @@ def verify_brevo_account(api_key: str, sender_email: str = "", timeout: int = 12
     except Exception as exc:
         return {"ok": False, "code": "network_error", "error": f"Could not reach Brevo API: {exc}"}
 
+    plans = [plan for plan in (acct.get("plan") or []) if isinstance(plan, dict)]
+
+    def credit_plan_score(plan: Dict[str, Any]) -> int:
+        description = " ".join(str(plan.get(key) or "") for key in ("type", "creditsType", "credits_type", "name")).lower()
+        if "sms" in description or "whatsapp" in description:
+            return -1
+        if any(token in description for token in ("email", "mail", "send")):
+            return 1
+        return 0
+
+    ordered_plans = sorted(plans, key=credit_plan_score, reverse=True)
     credits: Optional[int] = None
-    for plan in acct.get("plan") or []:
-        if isinstance(plan, dict) and plan.get("credits") is not None:
+    credits_type = ""
+    for plan in ordered_plans:
+        if plan.get("credits") is not None:
             try:
-                credits = int(plan.get("credits"))
+                credits = max(0, int(plan.get("credits")))
+                credits_type = str(plan.get("creditsType") or plan.get("credits_type") or "")
                 break
-            except Exception:
+            except (TypeError, ValueError):
                 pass
+
+    api_daily_limit: Optional[int] = None
+    daily_limit_keys = ("dailyLimit", "daily_limit", "dailyEmailLimit", "daily_email_limit", "emailDailyLimit", "email_daily_limit")
+    for quota_source in [acct] + ordered_plans:
+        for quota_key in daily_limit_keys:
+            if quota_source.get(quota_key) is not None:
+                try:
+                    api_daily_limit = max(0, int(quota_source[quota_key]))
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if api_daily_limit is not None:
+            break
 
     verified_senders: List[str] = []
     sender_verified: Optional[bool] = None
     warning = ""
-    try:
-        s_req = urllib.request.Request(
-            "https://api.brevo.com/v3/senders",
-            method="GET",
-            headers={"api-key": key, "Accept": "application/json"},
-        )
-        with urllib.request.urlopen(s_req, timeout=timeout) as s_resp:
-            s_data = json.loads(s_resp.read().decode("utf-8", errors="replace") or "{}")
-            for s_item in s_data.get("senders") or []:
-                em = str(s_item.get("email") or "").strip().lower()
-                if em and s_item.get("active", True):
-                    verified_senders.append(em)
-        clean_sender = (sender_email or "").strip().lower()
-        if clean_sender and verified_senders:
-            sender_verified = clean_sender in verified_senders
-            if not sender_verified:
-                warning = (
-                    f"API key is valid, but '{clean_sender}' is not listed under your Brevo Senders "
-                    f"({', '.join(verified_senders[:3])}). Make sure '{clean_sender}' or its domain is verified in Brevo → Senders."
-                )
-    except Exception:
-        pass
+    if check_senders:
+        try:
+            s_req = urllib.request.Request(
+                "https://api.brevo.com/v3/senders",
+                method="GET",
+                headers={"api-key": key, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(s_req, timeout=timeout) as s_resp:
+                s_data = json.loads(s_resp.read().decode("utf-8", errors="replace") or "{}")
+                for s_item in s_data.get("senders") or []:
+                    em = str(s_item.get("email") or "").strip().lower()
+                    if em and s_item.get("active", True):
+                        verified_senders.append(em)
+            clean_sender = (sender_email or "").strip().lower()
+            if clean_sender and verified_senders:
+                sender_verified = clean_sender in verified_senders
+                if not sender_verified:
+                    warning = (
+                        f"API key is valid, but '{clean_sender}' is not listed under your Brevo Senders "
+                        f"({', '.join(verified_senders[:3])}). Make sure '{clean_sender}' or its domain is verified in Brevo → Senders."
+                    )
+        except Exception:
+            pass
 
     return {
         "ok": True,
@@ -3079,9 +3281,70 @@ def verify_brevo_account(api_key: str, sender_email: str = "", timeout: int = 12
         "brevo_email": str(acct.get("email") or ""),
         "company_name": str(acct.get("companyName") or ""),
         "credits": credits,
+        "credits_type": credits_type,
+        "api_daily_limit": api_daily_limit,
         "verified_senders": verified_senders,
         "sender_verified": sender_verified,
         "warning": warning,
+    }
+
+
+def _serialize_account_work(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    def wrapped(db: HunterDatabase, *args: Any, **kwargs: Any) -> Any:
+        with db._outreach_lock:
+            return func(db, *args, **kwargs)
+    return wrapped
+
+
+@_serialize_account_work
+def refresh_brevo_account_quotas(db: HunterDatabase, timeout: int = 12) -> Dict[str, Any]:
+    """Refresh Brevo /v3/account credit data for each configured sender without exposing keys."""
+    accounts = db.list_brevo_accounts()
+    if not accounts:
+        return {"ok": False, "results": [], "accounts": [], "error": "No Brevo accounts are configured."}
+
+    def refresh_one(account: Dict[str, Any]) -> Dict[str, Any]:
+        account_id = int(account["id"])
+        full_account = db.get_brevo_account(account_id, include_secret=True)
+        if not full_account:
+            return {"id": account_id, "label": account["label"], "ok": False, "error": "Brevo account not found."}
+        check = verify_brevo_account(
+            str(full_account.get("api_key") or ""),
+            timeout=timeout,
+            check_senders=False,
+        )
+        error = "" if check.get("ok") else str(check.get("error") or "Could not refresh quota from Brevo.")
+        db.update_brevo_api_quota(
+            account_id,
+            credits_remaining=check.get("credits") if check.get("ok") else None,
+            credits_type=str(check.get("credits_type") or "") if check.get("ok") else "",
+            api_daily_limit=check.get("api_daily_limit") if check.get("ok") else None,
+            error=error,
+        )
+        return {
+            "id": account_id,
+            "label": str(account["label"]),
+            "ok": bool(check.get("ok")),
+            "credits": check.get("credits") if check.get("ok") else None,
+            "api_daily_limit": check.get("api_daily_limit") if check.get("ok") else None,
+            "error": error,
+        }
+
+    results: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
+        futures = [pool.submit(refresh_one, account) for account in accounts]
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                results.append({"id": 0, "label": "", "ok": False, "error": str(exc)[:500]})
+    results.sort(key=lambda result: int(result.get("id") or 0))
+    return {
+        "ok": all(result.get("ok") for result in results),
+        "results": results,
+        "accounts": db.list_brevo_accounts(),
+        "refreshed_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 
 
@@ -3391,6 +3654,7 @@ def send_brevo_email(
         }
 
 
+@_serialize_account_work
 def send_personalized_email_with_db(
     db: HunterDatabase,
     store: Dict[str, Any],
@@ -3400,6 +3664,7 @@ def send_personalized_email_with_db(
     generator_fn: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, str]]] = None,
     sender_fn: Optional[Callable[[Dict[str, Any], str, str, str, str], Dict[str, Any]]] = None,
     api_key: Optional[str] = None,
+    require_fresh_quota: bool = False,
 ) -> Dict[str, Any]:
     target_email = normalize_email_address(
         (recipient_email or "")
@@ -3439,7 +3704,10 @@ def send_personalized_email_with_db(
 
     settings = db.get_outreach_settings()
     auto_switch = bool(settings.get("multi_account_auto_switch", False))
-    account, select_note = db.select_available_brevo_account(auto_switch=auto_switch)
+    account, select_note = db.select_available_brevo_account(
+        auto_switch=auto_switch,
+        require_fresh_quota=require_fresh_quota,
+    )
     if not account:
         return {
             "ok": False,
@@ -3515,6 +3783,7 @@ def send_personalized_email_with_db(
         next_account, next_note = db.select_available_brevo_account(
             auto_switch=auto_switch,
             exclude_ids={failed_id},
+            require_fresh_quota=require_fresh_quota,
         )
         if not next_account:
             return {
@@ -3675,6 +3944,9 @@ def run_continuous_google_hunt(
     auto_send: bool = False,
     api_key: Optional[str] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    require_fresh_quota: bool = False,
+    stop_on_quota: Optional[bool] = None,
+    stop_on_send_error: bool = False,
 ) -> int:
     """
     Continuously queries Google Search with:
@@ -3968,7 +4240,12 @@ def run_continuous_google_hunt(
                         and rec_dict.get("has_mixed_stock")
                         and rec_dict.get("primary_email")
                     ):
-                        send_res = send_personalized_email_with_db(db, rec_dict, api_key=api_key)
+                        send_res = send_personalized_email_with_db(
+                            db,
+                            rec_dict,
+                            api_key=api_key,
+                            require_fresh_quota=require_fresh_quota,
+                        )
                         if send_res.get("ok"):
                             _emit({
                                 "event": "email_sent",
@@ -3979,25 +4256,58 @@ def run_continuous_google_hunt(
                                 "daily_limit": send_res.get("daily_limit"),
                                 "switched_notice": send_res.get("switched_notice", ""),
                             })
+                            should_stop_on_quota = (
+                                db.get_outreach_settings().get("stop_hunt_on_quota", True)
+                                if stop_on_quota is None
+                                else stop_on_quota
+                            )
+                            if should_stop_on_quota:
+                                current_settings = db.get_outreach_settings()
+                                available_account, quota_message = db.select_available_brevo_account(
+                                    auto_switch=bool(current_settings.get("multi_account_auto_switch")),
+                                    require_fresh_quota=require_fresh_quota,
+                                )
+                                if not available_account:
+                                    outreach_stopped_for_quota = True
+                                    _emit({
+                                        "event": "email_limit_reached",
+                                        "message": quota_message or "All enabled Brevo API or app-side limits are exhausted.",
+                                    })
+                                    stop_event.set()
+                                    for pending in pending_futs:
+                                        pending.cancel()
+                                    pending_futs = set()
+                                    break
                         elif send_res.get("stopped_due_to_limit"):
                             outreach_stopped_for_quota = True
                             _emit({
                                 "event": "email_limit_reached",
                                 "message": send_res.get("error"),
                             })
-                            if db.get_outreach_settings().get("stop_hunt_on_quota", True):
+                            should_stop_on_quota = (
+                                db.get_outreach_settings().get("stop_hunt_on_quota", True)
+                                if stop_on_quota is None
+                                else stop_on_quota
+                            )
+                            if should_stop_on_quota:
                                 stop_event.set()
                                 for p in pending_futs:
                                     p.cancel()
                                 pending_futs = set()
                                 break
-                        elif send_res.get("status") in ("failed", "ai_error"):
+                        elif send_res.get("status") in ("failed", "ai_error", "auth_error"):
                             _emit({
                                 "event": "email_error",
                                 "store_name": rec_dict.get("name"),
                                 "recipient_email": send_res.get("recipient_email"),
                                 "error": send_res.get("error"),
                             })
+                            if stop_on_send_error:
+                                stop_event.set()
+                                for pending in pending_futs:
+                                    pending.cancel()
+                                pending_futs = set()
+                                break
         finally:
             pool.shutdown(wait=not stop_event.is_set(), cancel_futures=True)
 

@@ -7,6 +7,7 @@ Zero external dependencies required (Python 3.9+ stdlib only).
 from __future__ import annotations
 
 import argparse
+import datetime
 import http.server
 import json
 import os
@@ -15,7 +16,7 @@ import threading
 import urllib.parse
 import uuid
 import webbrowser
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from hunter_engine import (
     CURATED_NICHE_PACKS,
@@ -26,6 +27,7 @@ from hunter_engine import (
     normalize_gemini_api_key,
     normalize_gemini_model_name,
     parse_bulk_brevo_accounts,
+    refresh_brevo_account_quotas,
     run_continuous_google_hunt,
     run_hunt_batch,
     send_personalized_email_with_db,
@@ -44,6 +46,9 @@ JOBS: Dict[str, Dict[str, Any]] = {}
 STOP_EVENTS: Dict[str, threading.Event] = {}
 JOBS_LOCK = threading.Lock()
 DB = HunterDatabase(DB_PATH)
+DAILY_SCHEDULER_STOP = threading.Event()
+DAILY_SCHEDULER_THREAD: threading.Thread | None = None
+SCHEDULED_JOB_ID: str | None = None
 
 # Static UI assets live in ./web and are served by HunterRequestHandler.
 
@@ -54,7 +59,217 @@ def _update_job(job_id: str, **patch: Any) -> None:
             JOBS[job_id].update(patch)
 
 
+def next_daily_run(now: datetime.datetime, time_value: str) -> datetime.datetime:
+    hour_text, minute_text = time_value.split(":", 1)
+    target = now.replace(hour=int(hour_text), minute=int(minute_text), second=0, microsecond=0)
+    if target <= now:
+        target += datetime.timedelta(days=1)
+    return target
+
+
+def _start_daily_scheduled_hunt() -> None:
+    global SCHEDULED_JOB_ID
+    settings = DB.get_outreach_settings()
+    if DAILY_SCHEDULER_STOP.is_set() or not settings.get("daily_schedule_enabled"):
+        return
+
+    with JOBS_LOCK:
+        active_job = next((job for job in JOBS.values() if not job.get("done")), None)
+    if active_job:
+        DB.update_daily_schedule_result(
+            "skipped",
+            "A scan is already running; the scheduled run was skipped to avoid overlapping work.",
+            mark_started=True,
+        )
+        return
+
+    if not DB.get_gemini_api_key():
+        DB.update_daily_schedule_result(
+            "blocked",
+            "Daily run needs a Gemini key. Configure Gemini in Settings; no email was sent.",
+            mark_started=True,
+        )
+        return
+    enabled_accounts = [account for account in DB.list_brevo_accounts() if account.get("enabled")]
+    if not enabled_accounts:
+        DB.update_daily_schedule_result(
+            "blocked",
+            "Daily run needs an enabled Brevo sender. Add one in Settings; no email was sent.",
+            mark_started=True,
+        )
+        return
+
+    refresh = refresh_brevo_account_quotas(DB)
+    settings = DB.get_outreach_settings()
+    if DAILY_SCHEDULER_STOP.is_set() or not settings.get("daily_schedule_enabled"):
+        return
+    if not refresh.get("results"):
+        DB.update_daily_schedule_result(
+            "blocked",
+            str(refresh.get("error") or "Could not refresh Brevo account limits."),
+            mark_started=True,
+        )
+        return
+
+    account, limit_message = DB.select_available_brevo_account(
+        auto_switch=bool(settings.get("multi_account_auto_switch")),
+        require_fresh_quota=True,
+    )
+    if not account:
+        status = "limit_reached" if "limit" in limit_message.lower() or "credits" in limit_message.lower() else "blocked"
+        DB.update_daily_schedule_result(status, limit_message or "No sender has available quota.", mark_started=True)
+        return
+
+    with JOBS_LOCK:
+        active_job = next((job for job in JOBS.values() if not job.get("done")), None)
+        if active_job:
+            DB.update_daily_schedule_result(
+                "skipped",
+                "A scan started during quota refresh; the scheduled run was skipped.",
+                mark_started=True,
+            )
+            return
+        job_id = str(uuid.uuid4())
+        stop_event = threading.Event()
+        JOBS[job_id] = {
+            "id": job_id,
+            "done": False,
+            "completed": 0,
+            "total": 0,
+            "emailsSent": 0,
+            "message": "Daily scheduled run starting…",
+            "scheduled": True,
+        }
+        STOP_EVENTS[job_id] = stop_event
+        SCHEDULED_JOB_ID = job_id
+
+    DB.update_daily_schedule_result(
+        "running",
+        f"Daily scan started. Using {account['label']}; multi-account failover is {'on' if settings.get('multi_account_auto_switch') else 'off'}.",
+        mark_started=True,
+    )
+    payload = {
+        "mode": "google-continuous",
+        "autoSend": True,
+        "dork": DEFAULT_GOOGLE_DORK,
+        "allowFallback": True,
+        "rescan": False,
+        "concurrency": 3,
+        "limit": 8,
+        "scheduled": True,
+        "requireFreshQuota": True,
+    }
+    threading.Thread(target=_launch_hunt_job, args=(job_id, payload, stop_event), daemon=True).start()
+
+
+def _stop_scheduled_hunt() -> bool:
+    with JOBS_LOCK:
+        if not SCHEDULED_JOB_ID:
+            return False
+        stop_event = STOP_EVENTS.get(SCHEDULED_JOB_ID)
+        job = JOBS.get(SCHEDULED_JOB_ID)
+        if stop_event and job and not job.get("done"):
+            stop_event.set()
+            job["message"] = "Stopping daily scheduled run…"
+            return True
+        return False
+
+
+def _daily_scheduler_loop(stop_event: threading.Event) -> None:
+    scheduled_for: Optional[datetime.datetime] = None
+    schedule_signature = ""
+    while not stop_event.is_set():
+        try:
+            settings = DB.get_outreach_settings()
+            if not settings.get("daily_schedule_enabled"):
+                scheduled_for = None
+                schedule_signature = ""
+                stop_event.wait(15)
+                continue
+
+            time_value = str(settings.get("daily_schedule_time") or "12:00")
+            now = datetime.datetime.now()
+            if time_value != schedule_signature or scheduled_for is None:
+                scheduled_for = next_daily_run(now, time_value)
+                schedule_signature = time_value
+                last_run_at = str(settings.get("daily_schedule_last_run_at") or "")
+                try:
+                    last_run_date = datetime.datetime.fromisoformat(last_run_at).date()
+                except ValueError:
+                    last_run_date = None
+                if last_run_date == scheduled_for.date():
+                    scheduled_for = next_daily_run(scheduled_for + datetime.timedelta(seconds=1), time_value)
+
+            seconds_left = (scheduled_for - now).total_seconds()
+            if seconds_left > 0:
+                stop_event.wait(min(seconds_left, 15.0))
+                continue
+
+            _start_daily_scheduled_hunt()
+            scheduled_for = next_daily_run(datetime.datetime.now() + datetime.timedelta(seconds=1), time_value)
+        except Exception as exc:
+            DB.update_daily_schedule_result("error", f"Daily scheduler error: {exc}")
+            stop_event.wait(15)
+
+
+def _scheduled_quota_remains(job_id: str, stop_event: threading.Event) -> bool:
+    settings = DB.get_outreach_settings()
+    account, message = DB.select_available_brevo_account(
+        auto_switch=bool(settings.get("multi_account_auto_switch")),
+        require_fresh_quota=True,
+    )
+    if account:
+        return True
+    _update_job(
+        job_id,
+        message=message or "All enabled Brevo API or app-side limits are exhausted.",
+        schedule_status="limit_reached",
+    )
+    stop_event.set()
+    return False
+
+
+def _send_saved_scheduled_leads(job_id: str, stop_event: threading.Event) -> bool:
+    candidates = [
+        store for store in DB.list_stores()
+        if store.get("has_mixed_stock")
+        and (store.get("primary_email") or store.get("all_emails"))
+        and store.get("outreach_status") != "sent"
+    ]
+    if candidates:
+        _update_job(job_id, message=f"Checking {len(candidates)} saved mixed-stock leads before discovering new stores…")
+    for index, store in enumerate(candidates, start=1):
+        if stop_event.is_set():
+            return False
+        result = send_personalized_email_with_db(DB, store, require_fresh_quota=True)
+        if result.get("ok"):
+            with JOBS_LOCK:
+                if job_id in JOBS:
+                    JOBS[job_id]["emailsSent"] = int(JOBS[job_id].get("emailsSent") or 0) + 1
+                    JOBS[job_id]["message"] = f"Daily run sent {index}/{len(candidates)} saved leads · {result.get('account_label')}"
+            if not _scheduled_quota_remains(job_id, stop_event):
+                return False
+        elif result.get("stopped_due_to_limit"):
+            _update_job(
+                job_id,
+                message=result.get("error", "All enabled Brevo API or app-side limits are exhausted."),
+                schedule_status="limit_reached",
+            )
+            stop_event.set()
+            return False
+        elif result.get("status") in ("failed", "ai_error", "auth_error"):
+            _update_job(
+                job_id,
+                message=result.get("error", "Scheduled outreach stopped after a send error."),
+                schedule_status="failed",
+            )
+            stop_event.set()
+            return False
+    return not stop_event.is_set()
+
+
 def _launch_hunt_job(job_id: str, payload: Dict[str, Any], stop_event: threading.Event) -> None:
+    global SCHEDULED_JOB_ID
     mode = str(payload.get("mode") or "google-continuous")
     limit = max(1, min(int(payload.get("limit") or 8), 30))
     concurrency = max(1, min(int(payload.get("concurrency") or 3), 6))
@@ -86,13 +301,27 @@ def _launch_hunt_job(job_id: str, payload: Dict[str, Any], stop_event: threading
                             JOBS[job_id]["emailsSent"] = int(JOBS[job_id].get("emailsSent") or 0) + 1
                             JOBS[job_id]["message"] = f"Message accepted by Brevo for {evt.get('recipient_email')}"
                 elif etype == "email_limit_reached":
-                    _update_job(job_id, message=evt.get("message", "Sender app-side cap reached."))
+                    _update_job(
+                        job_id,
+                        message=evt.get("message", "Sender app-side or Brevo API quota reached."),
+                        schedule_status="limit_reached",
+                    )
                 elif etype == "email_error":
-                    _update_job(job_id, message=evt.get("error", "Outreach could not be sent."))
+                    _update_job(
+                        job_id,
+                        message=evt.get("error", "Outreach could not be sent."),
+                        schedule_status="failed",
+                    )
                 elif etype == "idle_wait":
                     _update_job(job_id, message=evt.get("message", "Waiting for the next discovery batch…"))
                 elif etype == "stopped":
-                    _update_job(job_id, message=evt.get("message", "Scan stopped."))
+                    with JOBS_LOCK:
+                        job_status = str(JOBS.get(job_id, {}).get("schedule_status") or "")
+                    if job_status not in ("limit_reached", "failed"):
+                        _update_job(job_id, message=evt.get("message", "Scan stopped."))
+
+            if payload.get("scheduled") is True and not _send_saved_scheduled_leads(job_id, stop_event):
+                return
 
             run_continuous_google_hunt(
                 db=DB,
@@ -105,6 +334,9 @@ def _launch_hunt_job(job_id: str, payload: Dict[str, Any], stop_event: threading
                 auto_send=auto_send,
                 api_key=DB.get_gemini_api_key(),
                 on_event=_on_evt,
+                require_fresh_quota=payload.get("requireFreshQuota") is True,
+                stop_on_quota=True if payload.get("scheduled") is True else None,
+                stop_on_send_error=payload.get("scheduled") is True,
             )
         else:
             _update_job(job_id, message="Preparing storefront targets…")
@@ -165,9 +397,22 @@ def _launch_hunt_job(job_id: str, payload: Dict[str, Any], stop_event: threading
             else:
                 _update_job(job_id, message=f"Scan complete · {len(targets)} target(s) checked")
     except Exception as exc:
-        _update_job(job_id, message=f"Scan stopped: {exc}", error=str(exc))
+        _update_job(job_id, message=f"Scan stopped: {exc}", error=str(exc), schedule_status="failed")
     finally:
         _update_job(job_id, done=True)
+        if payload.get("scheduled") is True:
+            with JOBS_LOCK:
+                finished_job = dict(JOBS.get(job_id) or {})
+                if SCHEDULED_JOB_ID == job_id:
+                    SCHEDULED_JOB_ID = None
+            status = str(finished_job.get("schedule_status") or "")
+            if not status:
+                status = "stopped" if stop_event.is_set() else "completed"
+            message = str(finished_job.get("message") or "Daily scheduled run finished.")
+            try:
+                DB.update_daily_schedule_result(status, message)
+            except Exception:
+                pass
 
 class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
     server_version = "StockMixHunter/2.0"
@@ -259,6 +504,13 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                 {key: value for key, value in item.items() if key != "body"}
                 for item in DB.list_outbox(limit=50)
             ]
+            with JOBS_LOCK:
+                raw_scheduled_job = dict(JOBS.get(SCHEDULED_JOB_ID) or {}) if SCHEDULED_JOB_ID else {}
+            scheduled_job = {
+                key: raw_scheduled_job[key]
+                for key in ("id", "done", "completed", "total", "emailsSent", "message")
+                if key in raw_scheduled_job
+            } or None
             self._send_json(200, {
                 "settings": DB.get_outreach_settings(),
                 "accounts": DB.list_brevo_accounts(),
@@ -266,6 +518,7 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "suppressed": DB.list_suppressed_emails(),
                 "gemini": gemini_status,
                 "geminiConfigured": bool(gemini_status.get("configured")),
+                "scheduled_job": scheduled_job,
             })
             return
 
@@ -310,11 +563,27 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/outreach/settings":
+            if "daily_schedule_enabled" in payload and not isinstance(payload["daily_schedule_enabled"], bool):
+                self._send_error_json(400, "Daily schedule enabled must be a boolean.")
+                return
+            previous_settings = DB.get_outreach_settings()
+            wants_schedule = payload.get("daily_schedule_enabled", previous_settings["daily_schedule_enabled"])
+            enabling_schedule = bool(wants_schedule) and not previous_settings["daily_schedule_enabled"]
+            if enabling_schedule:
+                if not DB.get_gemini_api_key():
+                    self._send_error_json(400, "Configure Gemini before enabling the daily scheduled run.")
+                    return
+                if not any(account.get("enabled") for account in DB.list_brevo_accounts()):
+                    self._send_error_json(400, "Add an enabled Brevo sender before enabling the daily scheduled run.")
+                    return
             try:
                 updated = DB.update_outreach_settings(payload)
             except (TypeError, ValueError) as exc:
                 self._send_error_json(400, str(exc))
                 return
+            if previous_settings["daily_schedule_enabled"] and not updated["daily_schedule_enabled"]:
+                _stop_scheduled_hunt()
+                DB.update_daily_schedule_result("stopped", "Daily schedule disabled by the user.")
             self._send_json(200, {"settings": updated})
             return
 
@@ -377,13 +646,20 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"entry": entry, "suppressed": DB.list_suppressed_emails()})
             return
 
+        if path == "/api/brevo/refresh-quotas":
+            result = refresh_brevo_account_quotas(DB)
+            self._send_json(200, result)
+            return
+
         if path == "/api/brevo/verify":
             raw_id = payload.get("id")
+            account_id = None
             api_key = normalize_brevo_api_key(str(payload.get("api_key") or payload.get("apiKey") or ""))
             sender_email = str(payload.get("sender_email") or payload.get("senderEmail") or "").strip()
             if raw_id is not None and not api_key:
                 try:
-                    existing = DB.get_brevo_account(int(raw_id), include_secret=True)
+                    account_id = int(raw_id)
+                    existing = DB.get_brevo_account(account_id, include_secret=True)
                 except (ValueError, TypeError):
                     existing = None
                 if not existing:
@@ -392,6 +668,14 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                 api_key = normalize_brevo_api_key(str(existing.get("api_key") or ""))
                 sender_email = sender_email or str(existing.get("sender_email") or "")
             check = verify_brevo_account(api_key, sender_email=sender_email)
+            if account_id is not None:
+                DB.update_brevo_api_quota(
+                    account_id,
+                    credits_remaining=check.get("credits") if check.get("ok") else None,
+                    credits_type=str(check.get("credits_type") or "") if check.get("ok") else "",
+                    api_daily_limit=check.get("api_daily_limit") if check.get("ok") else None,
+                    error="" if check.get("ok") else str(check.get("error") or "Brevo quota check failed."),
+                )
             self._send_json(200 if check.get("ok") else 400, check)
             return
 
@@ -401,6 +685,7 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
             to_add: List[Dict[str, Any]] = []
             warning_msg = ""
             activate_first = False
+            verified_quota: Dict[str, Any] | None = None
             if isinstance(payload.get("accounts"), list):
                 to_add.extend(payload["accounts"])
             if isinstance(payload.get("bulkText"), str) and payload["bulkText"].strip():
@@ -414,6 +699,7 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                         self._send_json(400, {"error": check.get("error") or "Invalid Brevo API key.", "code": check.get("code")})
                         return
                     warning_msg = str(check.get("warning") or "")
+                    verified_quota = check
                     activate_first = True
                 to_add.append({
                     "label": payload.get("label") or f"Brevo ({single_email})",
@@ -426,7 +712,21 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
             if not added:
                 self._send_error_json(400, "No valid Brevo credentials found. Check the sender email and API key.")
                 return
-            self._send_json(200, {"added": added, "accounts": DB.list_brevo_accounts(), "warning": warning_msg})
+            if verified_quota:
+                for account in added:
+                    DB.update_brevo_api_quota(
+                        int(account["id"]),
+                        credits_remaining=verified_quota.get("credits"),
+                        credits_type=str(verified_quota.get("credits_type") or ""),
+                        api_daily_limit=verified_quota.get("api_daily_limit"),
+                    )
+            listed_accounts = DB.list_brevo_accounts()
+            added_ids = {int(account["id"]) for account in added}
+            self._send_json(200, {
+                "added": [account for account in listed_accounts if int(account["id"]) in added_ids],
+                "accounts": listed_accounts,
+                "warning": warning_msg,
+            })
             return
 
         if path.startswith("/api/brevo/accounts/") and path.endswith("/update"):
@@ -460,7 +760,18 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_error_json(400, str(exc))
                 return
             DB.set_active_brevo_account(account_id)
-            self._send_json(200, {"ok": True, "account": updated, "accounts": DB.list_brevo_accounts(), "verification": check})
+            DB.update_brevo_api_quota(
+                account_id,
+                credits_remaining=check.get("credits"),
+                credits_type=str(check.get("credits_type") or ""),
+                api_daily_limit=check.get("api_daily_limit"),
+            )
+            self._send_json(200, {
+                "ok": True,
+                "account": DB.get_brevo_account(account_id),
+                "accounts": DB.list_brevo_accounts(),
+                "verification": check,
+            })
             return
 
         if path.startswith("/api/brevo/accounts/") and path.endswith("/activate"):
@@ -645,7 +956,16 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
+    global DAILY_SCHEDULER_THREAD
     server = ReusableTCPServer((args.host, args.port), HunterRequestHandler)
+    DAILY_SCHEDULER_STOP.clear()
+    DAILY_SCHEDULER_THREAD = threading.Thread(
+        target=_daily_scheduler_loop,
+        args=(DAILY_SCHEDULER_STOP,),
+        name="StockMixDailyScheduler",
+        daemon=True,
+    )
+    DAILY_SCHEDULER_THREAD.start()
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     url = f"http://{display_host}:{args.port}"
     print(f"StockMix Hunter running at {url}")
@@ -657,6 +977,10 @@ def main() -> None:
         print("\nShutting down StockMix Hunter...")
         server.shutdown()
     finally:
+        DAILY_SCHEDULER_STOP.set()
+        if DAILY_SCHEDULER_THREAD:
+            DAILY_SCHEDULER_THREAD.join(timeout=3)
+        _stop_scheduled_hunt()
         server.server_close()
 
 if __name__ == "__main__":

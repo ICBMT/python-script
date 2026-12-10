@@ -117,6 +117,8 @@ function hydrateSettingsForm() {
   $('appUrlInput').value = settings.app_url || '';
   $('businessAddressInput').value = settings.business_address || '';
   $('stopOnQuotaCheck').checked = settings.stop_hunt_on_quota !== false;
+  $('dailyScheduleEnabled').checked = settings.daily_schedule_enabled === true;
+  $('dailyScheduleTime').value = settings.daily_schedule_time || '12:00';
   $('geminiModelInput').value = (outreachState.gemini || {}).model || settings.gemini_model || 'gemini-2.5-flash';
 }
 
@@ -152,6 +154,21 @@ function renderProviderReadiness() {
     : 'Manual review is on. Configure Gemini and add a Brevo sender in Settings to enable auto-send.';
 }
 
+function renderDailyScheduleStatus() {
+  const settings = outreachState.settings || {};
+  const enabled = settings.daily_schedule_enabled === true;
+  $('scheduleBadge').textContent = enabled ? 'Enabled' : 'Off';
+  $('scheduleBadge').className = `status-badge ${enabled ? 'status-good' : 'status-neutral'}`;
+  if (!enabled) {
+    $('dailyScheduleStatus').textContent = 'Daily schedule is disabled.';
+    return;
+  }
+  const lastStatus = settings.daily_schedule_last_status || 'No run yet';
+  const lastMessage = settings.daily_schedule_last_message || 'Waiting for the next scheduled time.';
+  const lastRun = settings.daily_schedule_last_run_at ? ` · ${formatDate(settings.daily_schedule_last_run_at)}` : '';
+  $('dailyScheduleStatus').textContent = `Enabled · daily at ${settings.daily_schedule_time || '12:00'} server local time. Last run: ${lastStatus}${lastRun}. ${lastMessage}`;
+}
+
 async function loadOutreachState() {
   const data = await requestJson('/api/outreach/state');
   outreachState = {
@@ -159,14 +176,21 @@ async function loadOutreachState() {
     accounts: data.accounts || [],
     outbox: data.outbox || [],
     suppressed: data.suppressed || [],
+    scheduledJob: data.scheduled_job || null,
     gemini: data.gemini || { configured: Boolean(data.geminiConfigured), model: (data.settings || {}).gemini_model },
   };
   hydrateSettingsForm();
+  renderDailyScheduleStatus();
   renderProviderReadiness();
   renderBrevoAccounts();
   renderOutbox();
   renderSuppressionList();
   if (activeStoreForCompose) updateComposerSendState();
+  if (outreachState.scheduledJob && !outreachState.scheduledJob.done && currentJobId !== outreachState.scheduledJob.id) {
+    currentJobId = outreachState.scheduledJob.id;
+    setRunningUI(true);
+    pollJob(currentJobId);
+  }
   return outreachState;
 }
 
@@ -423,7 +447,7 @@ function renderBrevoAccounts() {
   if (!accounts.length) {
     const row = document.createElement('tr');
     const cell = el('td', 'No sender accounts yet. Add and verify a Brevo API v3 key below.', 'empty-row');
-    cell.colSpan = 4;
+    cell.colSpan = 5;
     row.appendChild(cell);
     tbody.appendChild(row);
     return;
@@ -436,6 +460,22 @@ function renderBrevoAccounts() {
     row.appendChild(nameCell);
     row.appendChild(el('td', account.api_key_masked || '••••', 'mono'));
     row.appendChild(el('td', `${account.sent_count} / ${account.daily_limit}`, 'mono'));
+    const quotaCell = document.createElement('td');
+    if (account.api_quota_error) {
+      quotaCell.appendChild(el('span', 'Refresh failed', 'status-badge status-error'));
+      quotaCell.appendChild(el('div', account.api_quota_error, 'row-note'));
+    } else {
+      const hasCredits = account.api_credits_remaining !== null && account.api_credits_remaining !== undefined;
+      const hasApiDailyLimit = account.api_daily_limit !== null && account.api_daily_limit !== undefined;
+      if (hasCredits) {
+        const creditType = account.api_credits_type ? ` · ${account.api_credits_type}` : '';
+        quotaCell.appendChild(el('strong', `${account.api_credits_remaining} API credit${account.api_credits_remaining === 1 ? '' : 's'}${creditType}`));
+      }
+      if (hasApiDailyLimit) quotaCell.appendChild(el('div', `API daily limit: ${account.api_daily_limit}`, 'row-note'));
+      if (!hasCredits && !hasApiDailyLimit) quotaCell.appendChild(el('span', 'Not reported', 'row-note'));
+    }
+    quotaCell.appendChild(el('div', account.api_quota_checked_at ? `Checked ${formatDate(account.api_quota_checked_at)}` : 'Not checked yet', 'row-note'));
+    row.appendChild(quotaCell);
     const actionCell = document.createElement('td');
     const actions = document.createElement('div');
     actions.className = 'account-actions';
@@ -457,7 +497,7 @@ function renderBrevoAccounts() {
 function makeAccountEditRow(account) {
   const row = document.createElement('tr');
   const cell = document.createElement('td');
-  cell.colSpan = 4;
+  cell.colSpan = 5;
   const form = document.createElement('div');
   form.className = 'edit-account-row';
   const makeEditField = (labelText, inputType, value, placeholder) => {
@@ -495,10 +535,34 @@ function makeAccountEditRow(account) {
   return row;
 }
 
+async function refreshBrevoQuotas() {
+  const refreshButton = $('refreshBrevoQuotasBtn');
+  refreshButton.disabled = true;
+  refreshButton.textContent = 'Refreshing…';
+  setAccountFeedback('Checking each configured Brevo account for API-reported credits and quota data…');
+  try {
+    const data = await requestJson('/api/brevo/refresh-quotas', jsonOptions({}));
+    await loadOutreachState();
+    const results = data.results || [];
+    const successful = results.filter((result) => result.ok).length;
+    setAccountFeedback(
+      successful === results.length
+        ? `Refreshed Brevo quota data for ${successful} account(s).`
+        : `Refreshed ${successful} of ${results.length} account(s). Check the quota status column for errors.`,
+      successful === results.length ? 'success' : 'warning',
+    );
+  } catch (error) { setAccountFeedback(error.message, 'error'); }
+  finally {
+    refreshButton.disabled = false;
+    refreshButton.textContent = 'Refresh API limits';
+  }
+}
+
 async function verifyAccount(account) {
   try {
     setAccountFeedback(`Testing ${account.label}…`);
     const data = await requestJson('/api/brevo/verify', jsonOptions({ id: account.id }));
+    await loadOutreachState();
     setAccountFeedback(data.warning || `Brevo connection verified for ${data.brevo_email || account.sender_email}.`, data.warning ? 'warning' : 'success');
   } catch (error) { setAccountFeedback(error.message, 'error'); }
 }
@@ -634,11 +698,19 @@ async function saveOutreachSettings() {
     app_url: $('appUrlInput').value,
     business_address: $('businessAddressInput').value,
     stop_hunt_on_quota: $('stopOnQuotaCheck').checked,
+    daily_schedule_enabled: $('dailyScheduleEnabled').checked,
+    daily_schedule_time: $('dailyScheduleTime').value || '12:00',
   };
+  if (payload.daily_schedule_enabled && !outreachState.settings.daily_schedule_enabled) {
+    const confirmed = window.confirm(
+      `Enable unattended daily hunting and email sending at ${payload.daily_schedule_time} server local time? Eligible emails will be sent without individual draft review. Only enable this if you are authorized to contact these recipients and have reviewed your sending limits and opt-outs.`,
+    );
+    if (!confirmed) return;
+  }
   try {
     await requestJson('/api/outreach/settings', jsonOptions(payload));
     settingsDirty = false;
-    setAccountFeedback('Email preferences saved.', 'success');
+    setAccountFeedback('Email preferences and daily schedule saved.', 'success');
     await loadOutreachState();
   } catch (error) { setAccountFeedback(error.message, 'error'); }
 }
@@ -878,7 +950,8 @@ function bindEvents() {
   $('nextPage').addEventListener('click', () => { currentPage += 1; renderTable(); });
 
   $('saveSettingsBtn').addEventListener('click', saveOutreachSettings);
-  ['autoSwitchSelect', 'perLimitInput', 'signoffInput', 'replyToInput', 'appNameInput', 'appUrlInput', 'businessAddressInput', 'stopOnQuotaCheck'].forEach((id) => {
+  $('refreshBrevoQuotasBtn').addEventListener('click', refreshBrevoQuotas);
+  ['autoSwitchSelect', 'perLimitInput', 'signoffInput', 'replyToInput', 'appNameInput', 'appUrlInput', 'businessAddressInput', 'stopOnQuotaCheck', 'dailyScheduleEnabled', 'dailyScheduleTime'].forEach((id) => {
     $(id).addEventListener('input', markSettingsDirty);
     $(id).addEventListener('change', markSettingsDirty);
   });
@@ -937,6 +1010,9 @@ async function init() {
   selectedSettingsTab('ai');
   try {
     await Promise.all([loadStores(), loadOutreachState()]);
+    window.setInterval(() => {
+      loadOutreachState().catch(() => {});
+    }, 30000);
   } catch (error) {
     setFeedback($('errorBanner'), `Could not load the local workspace: ${error.message}`, 'error');
   }

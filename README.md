@@ -27,6 +27,12 @@ The database is created as `shopify_hunter.db` beside the app by default. Set `H
 
 The local SQLite file is not encrypted. Treat it like a secrets file, use a dedicated API key with the minimum needed access, and rotate a key if you suspect it was exposed. Keys are masked in the UI and omitted from API responses.
 
+### Daily scheduled run
+
+In **Settings → Email delivery**, you can enable a daily unattended store hunt and outreach run. It defaults to **off** and requires a confirmation because individual messages will not receive manual review. Each run tries eligible saved mixed-stock leads first, then discovers new stores. The default run time is **12:00 (noon) in the app server's local time**; choose another time if needed. Keep the app running at that time—missed runs are skipped rather than caught up later.
+
+Before a scheduled run, StockMix refreshes every configured Brevo account through `/v3/account`. It displays the API-reported credit balance and check time, decrements a known balance when Brevo accepts a message, and uses the app-side per-sender daily cap as an additional guardrail. Sender rows using the same API key share one provider credit balance. Brevo's reported `plan[].credits` value may be a credit balance rather than a daily allowance; when the API does not report quota data, the app shows it as unknown and relies on the app-side cap. A failed quota refresh blocks that sender for the scheduled run. The app-side counters roll over at local midnight. The scheduled run stops when the active sender (or eligible senders, if multi-account failover is enabled) runs out of app/API quota, when a send error occurs, or when you stop it. The app must remain open; the schedule is not a system service and will not run if the computer is asleep or StockMix is closed.
+
 ## Research workflow
 
 - **Search discovery** searches for mixed-stock Shopify storefronts and can continue through CommonCrawl and public directories during search cooldowns.

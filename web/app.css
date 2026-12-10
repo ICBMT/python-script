@@ -273,6 +273,12 @@ h1 span { color: var(--green); }
 .settings-form-grid { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 0 13px; margin-top: 10px; }
 .field-full { grid-column: 1 / -1; }
 .quota-option { margin-top: 1px; }
+.schedule-form-grid { grid-template-columns: minmax(150px, 220px) minmax(250px, 1fr); align-items: end; gap: 8px 16px; margin-top: 10px; }
+.schedule-form-grid .field { margin-bottom: 4px; }
+.schedule-enable-option { align-items: flex-start; padding-bottom: 10px; }
+.schedule-enable-option strong, .schedule-enable-option small { display: block; }
+.schedule-enable-option small { margin-top: 3px; color: var(--muted); font-size: 9px; font-weight: 500; }
+.schedule-status { margin-top: 9px; padding: 9px 10px; border: 1px solid #e5ece7; border-radius: 8px; color: #50665a; background: #f7faf8; font-size: 10px; line-height: 1.5; }
 .compact-table { margin-top: 10px; border: 1px solid var(--line); border-radius: 9px; }
 .compact-table table { width: 100%; border-collapse: collapse; font-size: 10px; }
 .compact-table th { padding: 8px 9px; border-bottom: 1px solid var(--line); color: #87938d; background: #f9fbfa; font-size: 8px; text-align: left; text-transform: uppercase; letter-spacing: .06em; white-space: nowrap; }
@@ -375,6 +381,7 @@ h1 span { color: var(--green); }
   .segmented-tabs { width: 100%; margin-top: 14px; }
   .segment { flex: 1; padding: 8px 5px; font-size: 9px; }
   .form-grid-search, .form-grid-curated, .settings-form-grid, .suppression-form { grid-template-columns: 1fr 1fr; gap: 5px 9px; }
+  .schedule-form-grid { grid-template-columns: 1fr; }
   .form-grid-search .field-wide { grid-column: 1 / -1; }
   .form-grid-search .field-small { max-width: none; }
   .option-row { display: grid; gap: 10px; }

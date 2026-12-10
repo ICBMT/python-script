@@ -167,10 +167,19 @@
           <section class="settings-section hidden" id="settingsEmail" role="tabpanel">
             <div class="settings-section-heading"><div><h3>Brevo sender</h3><p>Connect a verified sender through Brevo's API v3.</p></div><span id="brevoConfigBadge" class="status-badge status-neutral">Not configured</span></div>
             <div class="info-banner"><strong>Use a real, verified sender.</strong> A Brevo API key connects the app; it does not authenticate your domain. Configure SPF, DKIM and DMARC in your DNS provider and verify the sender in Brevo. TLS is already validated by Python's HTTPS client; adding custom HTTP headers cannot force inbox placement.</div>
+            <div class="settings-subsection schedule-subsection">
+              <div class="subsection-heading"><div><h4>Daily quota-aware run</h4><p>Starts a new continuous store hunt and sends eligible, unreached contacts until the available quota is exhausted.</p></div><span id="scheduleBadge" class="status-badge status-neutral">Off</span></div>
+              <div class="form-grid schedule-form-grid">
+                <div class="field"><label for="dailyScheduleTime">Run time (server local time)</label><input id="dailyScheduleTime" type="time" value="12:00" /></div>
+                <label class="check-option schedule-enable-option"><input id="dailyScheduleEnabled" type="checkbox" /><span class="custom-check"></span><span><strong>Enable daily scheduled auto-send</strong><small>Runs unattended; individual drafts are not reviewed first.</small></span></label>
+              </div>
+              <p class="field-hint">The app must be running at the scheduled time. It refreshes Brevo API credits first, then observes the app-side daily cap and any API-reported limit. It uses the active sender only unless multi-account failover is enabled. Scheduled sending is off by default.</p>
+              <div id="dailyScheduleStatus" class="schedule-status" role="status">Daily schedule is disabled.</div>
+            </div>
             <div class="settings-subsection">
               <div class="subsection-heading"><h4>Sending preferences</h4><button id="saveSettingsBtn" class="button button-primary button-small" type="button">Save preferences</button></div>
               <div class="form-grid settings-form-grid">
-                <div class="field"><label for="autoSwitchSelect">When a sender reaches the app limit</label><select id="autoSwitchSelect"><option value="0">Stop and wait for review</option><option value="1">Fail over to another verified sender</option></select><span class="field-hint">Failover is for separate legitimate senders—not a way around provider limits.</span></div>
+                <div class="field"><label for="autoSwitchSelect">When a sender reaches an app or Brevo API limit</label><select id="autoSwitchSelect"><option value="0">Stop and wait for review</option><option value="1">Fail over to another verified sender</option></select><span class="field-hint">Failover is for separate legitimate senders—not a way around provider limits.</span></div>
                 <div class="field"><label for="perLimitInput">App-side daily cap per sender</label><input id="perLimitInput" type="number" min="1" max="300" value="250" /><span class="field-hint">This is an additional conservative guardrail, not your Brevo plan limit.</span></div>
                 <div class="field"><label for="signoffInput">Sign-off name</label><input id="signoffInput" type="text" value="" maxlength="80" /></div>
                 <div class="field"><label for="replyToInput">Reply-to email</label><input id="replyToInput" type="email" placeholder="hello@yourdomain.com" /></div>
@@ -178,11 +187,11 @@
                 <div class="field"><label for="appUrlInput">App listing URL</label><input id="appUrlInput" type="url" placeholder="https://apps.shopify.com/…" maxlength="240" /></div>
                 <div class="field field-full"><label for="businessAddressInput">Business mailing address (if required for your recipients)</label><input id="businessAddressInput" type="text" maxlength="240" placeholder="Business name, street, city, postal code, country" /><span class="field-hint">If provided, Gemini will include it in the footer. Requirements vary by jurisdiction; this tool is not legal advice.</span></div>
               </div>
-              <label class="check-option quota-option"><input id="stopOnQuotaCheck" type="checkbox" checked /><span class="custom-check"></span><span>Stop an automatic scan when all configured senders hit the app-side cap</span></label>
+              <label class="check-option quota-option"><input id="stopOnQuotaCheck" type="checkbox" checked /><span class="custom-check"></span><span>Stop an automatic scan when all enabled senders hit their app or Brevo API limits</span></label>
             </div>
             <div class="settings-subsection">
-              <div class="subsection-heading"><div><h4>Configured Brevo accounts</h4><p>Secrets are masked; use Edit to replace a key.</p></div></div>
-              <div class="table-wrap compact-table"><table><thead><tr><th>Sender</th><th>Key</th><th>Sent / cap</th><th>Actions</th></tr></thead><tbody id="brevoAccountsBody"><tr><td colspan="4" class="empty-row">Loading accounts…</td></tr></tbody></table></div>
+              <div class="subsection-heading"><div><h4>Configured Brevo accounts</h4><p>API credits are refreshed from Brevo; a reported balance may not equal a daily sending allowance. Sender rows using the same API key share one provider credit balance.</p></div><button id="refreshBrevoQuotasBtn" class="button button-outline button-small" type="button">Refresh API limits</button></div>
+              <div class="table-wrap compact-table"><table><thead><tr><th>Sender</th><th>Key</th><th>App sent / cap</th><th>Brevo API quota</th><th>Actions</th></tr></thead><tbody id="brevoAccountsBody"><tr><td colspan="5" class="empty-row">Loading accounts…</td></tr></tbody></table></div>
             </div>
             <div class="settings-subsection">
               <h4>Add and verify a Brevo account</h4>

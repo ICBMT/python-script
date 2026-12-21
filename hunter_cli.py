@@ -16,6 +16,7 @@ from typing import List
 from hunter_engine import (
     CURATED_NICHE_PACKS,
     DEFAULT_GOOGLE_DORK,
+    DISCOVERY_NICHE_MODIFIERS,
     HunterDatabase,
     normalize_brevo_api_key,
     parse_bulk_brevo_accounts,
@@ -71,7 +72,8 @@ def main(argv: List[str] | None = None) -> int:
         choices=["google-continuous", "urls", "curated"],
     )
     parser.add_argument("--dork", default=DEFAULT_GOOGLE_DORK)
-    parser.add_argument("--query", default="")
+    parser.add_argument("--query", default="", help="Extra discovery terms, e.g. a location or product type")
+    parser.add_argument("--niche", choices=tuple(DISCOVERY_NICHE_MODIFIERS.keys()), default="", help="Focused store category for continuous search")
     parser.add_argument("--pack", default="")
     parser.add_argument("--targets", default="", help="JSON array or newline/comma separated URLs")
     parser.add_argument("--limit", type=int, default=12)
@@ -253,6 +255,7 @@ def main(argv: List[str] | None = None) -> int:
                 stop_event=stop_event,
                 base_dork=args.dork,
                 extra_filter=args.query,
+                niche=args.niche,
                 concurrency=args.concurrency,
                 max_products=args.max_products,
                 allow_fallback=args.allow_fallback,

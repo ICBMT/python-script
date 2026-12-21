@@ -927,8 +927,10 @@ class HunterEngineTests(unittest.TestCase):
                 self.assertNotIn(environment_key, json.dumps(status))
 
             with mock.patch.dict(os.environ, {"GEMINI_API_KEY": saved_key}):
-                with self.assertRaisesRegex(RuntimeError, "cooling down"):
+                with self.assertRaisesRegex(RuntimeError, "cooling down.*quota exhausted"):
                     db.get_gemini_api_key_candidates()
+                retriable = db.get_gemini_api_key_candidates(include_cooldown=True)
+                self.assertEqual([item["id"] for item in retriable], [key["id"]])
                 status = db.get_gemini_status()
                 self.assertEqual(status["available_key_count"], 0)
                 self.assertFalse(status["environment_available"])

@@ -96,10 +96,20 @@ def _start_daily_scheduled_hunt() -> None:
         )
         return
 
-    if not DB.get_gemini_api_key():
+    gemini_status = DB.get_gemini_status()
+    if not gemini_status.get("configured"):
         DB.update_daily_schedule_result(
             "blocked",
             "Daily run needs a Gemini key. Configure Gemini in Settings; no email was sent.",
+            mark_started=True,
+        )
+        return
+    try:
+        DB.get_gemini_api_key_candidates()
+    except RuntimeError as exc:
+        DB.update_daily_schedule_result(
+            "blocked",
+            f"Daily run paused because no Gemini key is currently available. {exc}",
             mark_started=True,
         )
         return
@@ -763,14 +773,72 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/gemini/test":
             raw_key = str(payload.get("api_key") or payload.get("apiKey") or "")
-            api_key = normalize_gemini_api_key(raw_key) if raw_key.strip() else DB.get_gemini_api_key()
             try:
                 model = normalize_gemini_model_name(str(payload.get("model") or DB.get_gemini_status()["model"]))
             except ValueError as exc:
                 self._send_error_json(400, str(exc))
                 return
-            check = _redact_gemini_check(verify_gemini_api_key(api_key, model_name=model), api_key)
-            self._send_json(200 if check.get("ok") else 400, check)
+            if raw_key.strip():
+                api_key = normalize_gemini_api_key(raw_key)
+                check = _redact_gemini_check(verify_gemini_api_key(api_key, model_name=model), api_key)
+                self._send_json(200 if check.get("ok") else 400, check)
+                return
+
+            try:
+                candidates = DB.get_gemini_api_key_candidates(include_cooldown=True)
+            except RuntimeError as exc:
+                self._send_error_json(400, str(exc))
+                return
+            if not candidates:
+                self._send_error_json(400, "Paste a Gemini key or configure one in Settings before testing.")
+                return
+
+            checks: Dict[int, Dict[str, Any]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+                futures = {
+                    pool.submit(verify_gemini_api_key, str(candidate.get("api_key") or ""), model_name=model): index
+                    for index, candidate in enumerate(candidates)
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    index = futures[future]
+                    try:
+                        check = future.result()
+                    except Exception as exc:
+                        check = {"ok": False, "code": "verification_failed", "error": str(exc)}
+                    candidate = candidates[index]
+                    api_key = str(candidate.get("api_key") or "")
+                    safe_check = _redact_gemini_check(check, api_key)
+                    checks[index] = safe_check
+                    key_id = int(candidate.get("id") or 0)
+                    if key_id:
+                        retryable, cooldown_seconds = (False, 0)
+                        if not safe_check.get("ok"):
+                            retryable, cooldown_seconds = _gemini_retry_policy(str(safe_check.get("error") or ""))
+                        DB.record_gemini_api_key_result(
+                            key_id,
+                            ok=bool(safe_check.get("ok")),
+                            error=str(safe_check.get("error") or ""),
+                            cooldown_seconds=cooldown_seconds if retryable else 0,
+                            verified=bool(safe_check.get("ok")),
+                        )
+
+            check_results = []
+            for index, candidate in enumerate(candidates):
+                key_id = int(candidate.get("id") or 0)
+                check_results.append({
+                    "id": key_id or None,
+                    "label": str(candidate.get("label") or "Gemini API key"),
+                    "api_key_masked": HunterDatabase._mask_key(str(candidate.get("api_key") or "")),
+                    "check": checks[index],
+                })
+            passed = sum(1 for item in check_results if item["check"].get("ok"))
+            self._send_json(200 if passed else 400, {
+                "ok": passed > 0,
+                "model": model,
+                "checks": check_results,
+                "gemini": DB.get_gemini_status(),
+                "error": "" if passed else "No saved Gemini key passed the connection test. Review the per-key provider errors and check that the selected model is available to each key.",
+            })
             return
 
         if path == "/api/gemini/config":
@@ -1054,7 +1122,12 @@ class HunterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_error_json(400, "Extra niche terms must be 200 characters or fewer.")
                 return
             if auto_send:
-                if not DB.get_gemini_api_key():
+                try:
+                    gemini_candidates = DB.get_gemini_api_key_candidates()
+                except RuntimeError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                if not gemini_candidates:
                     self._send_error_json(400, "Configure Gemini in Settings before enabling automatic outreach.")
                     return
                 if not DB.list_brevo_accounts():

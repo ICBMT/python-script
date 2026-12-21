@@ -165,6 +165,35 @@ class LocalAppApiTests(unittest.TestCase):
             model_name="gemini-2.5-flash",
         )
 
+    def test_global_gemini_test_rechecks_keys_in_cooldown_and_restores_valid_ones(self):
+        first = "AIzaSy-cooldown-valid-key-123456"
+        second = "AIzaSy-cooldown-limited-key-654321"
+        keys = app.DB.add_gemini_api_keys([
+            {"label": "Recovered key", "api_key": first},
+            {"label": "Still limited key", "api_key": second},
+        ])
+        for item in keys:
+            app.DB.record_gemini_api_key_result(
+                item["id"], ok=False, error="Gemini API HTTP 429: resource exhausted", cooldown_seconds=300,
+            )
+
+        def verify(api_key, model_name):
+            if api_key == second:
+                return {"ok": False, "code": "verification_failed", "error": "Gemini API HTTP 429: resource exhausted"}
+            return {"ok": True, "code": "verified", "model": model_name, "error": ""}
+
+        with mock.patch.object(app, "verify_gemini_api_key", side_effect=verify) as verify_mock:
+            response, raw = self.request("/api/gemini/test", method="POST", payload={"model": "gemini-2.5-flash"})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(verify_mock.call_count, 2)
+        result = json.loads(raw.decode("utf-8"))
+        self.assertEqual(sum(1 for item in result["checks"] if item["check"]["ok"]), 1)
+        self.assertEqual(result["gemini"]["available_key_count"], 1)
+        self.assertEqual(result["gemini"]["cooling_down_count"], 1)
+        self.assertEqual(result["gemini"]["keys"][0]["last_status"], "ready")
+        self.assertNotIn(first, raw.decode("utf-8"))
+        self.assertNotIn(second, raw.decode("utf-8"))
+
     def test_gemini_test_endpoint_redacts_a_provider_error_that_contains_the_key(self):
         secret = "AIzaSy-test-endpoint-secret-123456"
         with (
@@ -177,6 +206,26 @@ class LocalAppApiTests(unittest.TestCase):
         self.assertEqual(response.status, 400)
         self.assertNotIn(secret, raw.decode("utf-8"))
         self.assertIn("[redacted]", raw.decode("utf-8"))
+
+    def test_auto_send_reports_gemini_cooldown_reason_before_starting_a_scan(self):
+        key = "AIzaSy-auto-send-cooldown-key-123456"
+        saved = app.DB.add_gemini_api_keys([{"label": "Primary", "api_key": key}])[0]
+        app.DB.record_gemini_api_key_result(
+            saved["id"],
+            ok=False,
+            error="Gemini API HTTP 429: quota is not available for this model",
+            cooldown_seconds=300,
+        )
+        response, raw = self.request("/api/hunt", method="POST", payload={
+            "mode": "google-continuous",
+            "dork": app.DEFAULT_GOOGLE_DORK,
+            "autoSend": True,
+        })
+        self.assertEqual(response.status, 400)
+        message = json.loads(raw.decode("utf-8"))["error"]
+        self.assertIn("cooling down", message)
+        self.assertIn("quota is not available for this model", message)
+        self.assertIn("Test connection", message)
 
     def test_discovery_niche_is_exposed_validated_and_passed_into_scan_job(self):
         _response, raw = self.request("/api/stores")

@@ -2791,7 +2791,7 @@ class HunterDatabase:
             output.append(item)
         return output
 
-    def get_gemini_api_key_candidates(self) -> List[Dict[str, Any]]:
+    def get_gemini_api_key_candidates(self, include_cooldown: bool = False) -> List[Dict[str, Any]]:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT gemini_key_cursor FROM outreach_settings WHERE id = 1").fetchone()
@@ -2800,7 +2800,7 @@ class HunterDatabase:
                 "SELECT * FROM gemini_api_keys WHERE enabled = 1 ORDER BY id ASC"
             ).fetchall()
         saved_keys = [dict(row) for row in all_rows]
-        candidates = [
+        candidates = saved_keys if include_cooldown else [
             item for item in saved_keys
             if not str(item.get("cooldown_until") or "") or str(item.get("cooldown_until") or "") <= now
         ]
@@ -2816,7 +2816,21 @@ class HunterDatabase:
         if candidates:
             return candidates
         if saved_keys:
-            raise RuntimeError("All saved Gemini API keys are temporarily unavailable or cooling down. Test a key or try again later.")
+            retry_times = sorted(
+                str(item.get("cooldown_until") or "")
+                for item in saved_keys
+                if str(item.get("cooldown_until") or "")
+            )
+            recent_error = next(
+                (str(item.get("last_error") or "").strip() for item in saved_keys if str(item.get("last_error") or "").strip()),
+                "",
+            )
+            retry_note = f" Earliest retry time: {retry_times[0]}." if retry_times else ""
+            error_note = f" Last provider error: {recent_error}." if recent_error else ""
+            raise RuntimeError(
+                f"All {len(saved_keys)} saved Gemini API keys are cooling down.{retry_note}{error_note} "
+                "Use Settings → AI writing → Test connection to recheck the saved keys; a key that passes will be available immediately."
+            )
         return []
 
     def get_gemini_api_key(self) -> str:

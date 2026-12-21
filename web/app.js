@@ -779,12 +779,37 @@ async function testGemini() {
   const apiKey = firstLine.includes('|') ? firstLine.split('|').slice(1).join('|').trim() : firstLine;
   const testButton = $('testGeminiBtn');
   testButton.disabled = true;
-  setFeedback($('settingsFeedback'), apiKey ? 'Testing the first pasted key and selected model…' : 'Testing the next available saved Gemini key…');
+  setFeedback($('settingsFeedback'), apiKey
+    ? 'Testing the first pasted key and selected model…'
+    : 'Rechecking every saved Gemini key, including keys in cooldown…');
   try {
     const data = await requestJson('/api/gemini/test', jsonOptions({ api_key: apiKey, model }));
-    setFeedback($('settingsFeedback'), `Gemini connection verified · ${data.model}.`, 'success');
-  } catch (error) { setFeedback($('settingsFeedback'), error.data?.error || error.message, 'error'); }
-  finally { testButton.disabled = false; }
+    if (data.checks) {
+      outreachState.gemini = data.gemini || outreachState.gemini;
+      renderGeminiKeys();
+      renderProviderReadiness();
+      const passed = data.checks.filter((item) => item.check?.ok).length;
+      const failed = data.checks.filter((item) => !item.check?.ok);
+      const details = failed.map((item) => `${item.label}: ${item.check?.error || 'connection failed'}`).join(' · ');
+      setFeedback(
+        $('settingsFeedback'),
+        `Rechecked ${data.checks.length} key${data.checks.length === 1 ? '' : 's'} · ${passed} available${details ? ` · ${details}` : ''}`,
+        failed.length ? 'warning' : 'success',
+      );
+    } else {
+      setFeedback($('settingsFeedback'), `Gemini connection verified · ${data.model}.`, 'success');
+    }
+  } catch (error) {
+    if (error.data?.gemini) {
+      outreachState.gemini = error.data.gemini;
+      renderGeminiKeys();
+      renderProviderReadiness();
+    }
+    const checks = error.data?.checks || [];
+    const details = checks.map((item) => `${item.label}: ${item.check?.error || 'connection failed'}`).join(' · ');
+    const message = details ? `${error.data?.error || error.message} ${details}` : (error.data?.error || error.message);
+    setFeedback($('settingsFeedback'), message, 'error');
+  } finally { testButton.disabled = false; }
 }
 
 async function saveGemini() {

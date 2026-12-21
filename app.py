@@ -353,6 +353,12 @@ def _launch_hunt_job(job_id: str, payload: Dict[str, Any], stop_event: threading
                         completed=int(evt.get("scanned") or 0),
                         message=f"Scanned {store.get('name') or store.get('domain')} · {store.get('status')}",
                     )
+                elif etype == "store_skipped":
+                    _update_job(
+                        job_id,
+                        completed=int(evt.get("scanned") or 0),
+                        message=str(evt.get("message") or "Skipped a store outside the selected niche."),
+                    )
                 elif etype == "email_sent":
                     with JOBS_LOCK:
                         if job_id in JOBS:

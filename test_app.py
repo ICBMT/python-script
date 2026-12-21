@@ -223,9 +223,10 @@ class LocalAppApiTests(unittest.TestCase):
         })
         self.assertEqual(response.status, 400)
         message = json.loads(raw.decode("utf-8"))["error"]
-        self.assertIn("cooling down", message)
+        self.assertIn("provider cooldown", message)
         self.assertIn("quota is not available for this model", message)
-        self.assertIn("Test connection", message)
+        self.assertIn("generateContent quota", message)
+        self.assertNotIn("Test connection", message)
 
     def test_discovery_niche_is_exposed_validated_and_passed_into_scan_job(self):
         _response, raw = self.request("/api/stores")

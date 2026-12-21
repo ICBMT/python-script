@@ -139,6 +139,80 @@ DISCOVERY_NICHE_MODIFIERS: Dict[str, List[str]] = {
     ],
 }
 
+# Search results are not guaranteed to respect their query, and the CommonCrawl
+# fallback is intentionally broad. These match terms are a final relevance gate
+# over the store name, public homepage text, and sampled product titles.
+DISCOVERY_NICHE_MATCH_TERMS: Dict[str, List[str]] = {
+    "Thrift & Vintage": [
+        "thrift", "vintage", "secondhand", "second hand", "preloved", "pre loved",
+        "preowned", "pre owned", "resale", "consignment", "retro", "used clothing",
+        "used apparel", "recommerce", "curated vintage", "reworked vintage",
+    ],
+    "Secondhand & Resale": [
+        "secondhand", "second hand", "preloved", "pre loved", "preowned", "pre owned",
+        "resale", "consignment", "thrift", "used clothing", "used apparel", "recommerce",
+    ],
+    "Antiques & Collectibles": [
+        "antique", "collectible", "collectables", "memorabilia", "trading cards",
+        "vintage toys", "rare coins", "comic books", "estate jewelry",
+    ],
+    "Sustainable & Upcycled": [
+        "sustainable", "upcycled", "recycled", "eco friendly", "ethical", "circular",
+        "slow fashion", "zero waste", "fair trade", "reclaimed", "organic cotton", "reworked",
+    ],
+    "Apparel & Streetwear": [
+        "apparel", "clothing", "streetwear", "fashion", "activewear", "outerwear",
+        "denim", "t shirt", "tshirt", "sneaker", "footwear", "swimwear", "lingerie",
+    ],
+    "Home & Furniture": [
+        "home decor", "homeware", "home goods", "furniture", "interior decor", "bedding",
+        "tableware", "cookware", "kitchenware", "sofa", "rug", "lighting", "ceramics",
+    ],
+    "Beauty & Wellness": [
+        "beauty", "skincare", "skin care", "cosmetics", "makeup", "haircare", "hair care",
+        "body care", "wellness", "self care", "supplements", "fragrance", "perfume", "sunscreen",
+    ],
+    "Coffee & Specialty Food": [
+        "coffee", "roaster", "roasters", "specialty tea", "tea", "specialty food", "gourmet", "pantry",
+        "grocery", "chocolate", "snack", "spice", "sauce", "food", "bakery", "beverage",
+    ],
+}
+
+
+def _normalize_discovery_text(value: Any) -> str:
+    text = html.unescape(str(value or "")).lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def store_matches_discovery_niche(store: Any, niche: str) -> bool:
+    """Require visible storefront/category evidence when a narrow niche is selected."""
+    terms = DISCOVERY_NICHE_MATCH_TERMS.get(str(niche or "").strip())
+    if not terms:
+        return True
+
+    def _get(field_name: str) -> Any:
+        if isinstance(store, dict):
+            return store.get(field_name)
+        return getattr(store, field_name, "")
+
+    parts = [
+        _get("name"),
+        _get("domain"),
+        _get("url"),
+        _get("_niche_text"),
+    ]
+    for sample_field in ("orderable_samples", "zero_stock_samples"):
+        samples = _get(sample_field) or []
+        if isinstance(samples, list):
+            for sample in samples:
+                if isinstance(sample, dict):
+                    parts.extend((sample.get("title"), sample.get("vendor"), sample.get("product_type"), sample.get("tags")))
+                else:
+                    parts.append(sample)
+    searchable = f" {_normalize_discovery_text(' '.join(str(part or '') for part in parts))} "
+    return any(f" {_normalize_discovery_text(term)} " in searchable for term in terms)
+
 
 def build_discovery_modifiers(extra_filter: str = "", niche: str = "") -> List[str]:
     clean_extra = " ".join(str(extra_filter or "").split())
@@ -1480,7 +1554,15 @@ def _search_via_gemini_grounding(
     try:
         clean_model = normalize_gemini_model_name(model_name or "gemini-2.5-flash")
         if db:
-            raw = _gemini_generate_request_with_rotation(db, clean_model, payload, timeout=8)
+            # Google Search grounding has feature-specific quotas. A grounding-only
+            # 429 must not cool down keys for ordinary text generation.
+            raw = _gemini_generate_request_with_rotation(
+                db,
+                clean_model,
+                payload,
+                timeout=8,
+                record_key_result=False,
+            )
         else:
             raw = _gemini_generate_request(clean_model, key, payload, timeout=8)
         data = json.loads(raw)
@@ -1942,6 +2024,7 @@ def scan_shopify_store(
     max_products: int = 1000,
     timeout: int = 12,
     discovery_source: str = "Manual URL",
+    niche: str = "",
 ) -> StoreScanResult:
     norm_url = normalize_store_url(raw_target)
     if not norm_url:
@@ -1985,6 +2068,45 @@ def scan_shopify_store(
     canonical_base = norm_url
     fetch_errors: List[str] = []
     waf_status_code: Optional[int] = None
+
+    def _visible_text(markup: str) -> str:
+        text = re.sub(
+            r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<template[\s\S]*?</template>|<noscript[\s\S]*?</noscript>|<[^>]+>",
+            " ",
+            html.unescape(str(markup or "")[:300_000]),
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _has_selected_niche_evidence(
+        products: Optional[Sequence[Dict[str, Any]]] = None,
+        extra_html: str = "",
+    ) -> bool:
+        meta_signals = " ".join(
+            str(meta_data.get(key) or "")
+            for key in ("name", "description", "meta_title", "title", "url")
+            if isinstance(meta_data, dict)
+        )
+        product_signals: List[str] = []
+        for product in list(products or []) + result.orderable_samples + result.zero_stock_samples:
+            if not isinstance(product, dict):
+                continue
+            for key in ("title", "vendor", "product_type", "tags"):
+                value = product.get(key)
+                if isinstance(value, (list, tuple, set)):
+                    product_signals.extend(str(item) for item in value)
+                elif value:
+                    product_signals.append(str(value))
+        result._niche_text = _normalize_discovery_text(
+            f"{result.name} {meta_signals} {_visible_text(home_html)[:12000]} "
+            f"{_visible_text(extra_html)[:12000]} {' '.join(product_signals)}"
+        )
+        return store_matches_discovery_niche(result, niche)
+
+    def _outside_selected_niche() -> StoreScanResult:
+        result.status = "Skipped · outside selected niche"
+        result.error_message = f"No public storefront evidence matched selected niche: {niche}"
+        return result
 
     def _probe_base(base_candidate: str) -> None:
         nonlocal meta_data, home_html, canonical_base, waf_status_code
@@ -2044,6 +2166,34 @@ def scan_shopify_store(
             if home_html or result.is_shopify or waf_status_code is not None:
                 break
 
+    # Enforce the selected niche before the full inventory/contact scan. Search
+    # and CommonCrawl results are broad, so use public homepage/meta signals and
+    # at most a small product sample to decide whether a host is a valid target.
+    if niche and result.is_shopify and not _has_selected_niche_evidence():
+        niche_probe_products: List[Dict[str, Any]] = []
+        for endpoint in ("/collections/all/products.json", "/products.json"):
+            _, sample, _ = _fetch_paginated_shopify_json(
+                canonical_base,
+                endpoint,
+                max_products=max(1, min(max_products, 100)),
+                timeout=min(timeout, 8),
+            )
+            if sample:
+                niche_probe_products.extend(sample)
+                if _has_selected_niche_evidence(niche_probe_products):
+                    break
+        if not _has_selected_niche_evidence(niche_probe_products):
+            try:
+                _, _, collections_html = fetch_url(
+                    f"{canonical_base}/collections/all",
+                    timeout=min(timeout, 8),
+                    resolve_dns=False,
+                )
+            except Exception:
+                collections_html = ""
+        if not _has_selected_niche_evidence(niche_probe_products, collections_html):
+            return _outside_selected_niche()
+
     # Stage 1: Multi-page /collections/all/products.json (preserves true merchandising order)
     json_source_label = ""
     final_c, coll_prods, err_c = _fetch_paginated_shopify_json(
@@ -2072,6 +2222,19 @@ def scan_shopify_store(
             json_source_label = f"Catalog JSON ({len(root_prods)} SKUs)"
         elif err_p in _WAF_OR_THROTTLE_CODES:
             waf_status_code = err_p
+
+    if niche and result.is_shopify and not _has_selected_niche_evidence(products_list):
+        if not collections_html:
+            try:
+                _, _, collections_html = fetch_url(
+                    f"{canonical_base}/collections/all",
+                    timeout=min(timeout, 8),
+                    resolve_dns=False,
+                )
+            except Exception:
+                collections_html = ""
+        if not _has_selected_niche_evidence(products_list, collections_html):
+            return _outside_selected_niche()
 
     if not result.is_shopify and not home_html:
         if waf_status_code == 429:
@@ -2239,6 +2402,11 @@ def scan_shopify_store(
     result.socials = merged_socials
     result.addresses = all_addresses[:3]
     result.contact_pages = contact_pages[:8]
+
+    # Transient relevance text is used only by continuous discovery; raw markup is
+    # neither persisted to SQLite nor serialized to the browser.
+    if niche:
+        _has_selected_niche_evidence(products_list, collections_html)
     return result
 
 
@@ -2828,8 +2996,8 @@ class HunterDatabase:
             retry_note = f" Earliest retry time: {retry_times[0]}." if retry_times else ""
             error_note = f" Last provider error: {recent_error}." if recent_error else ""
             raise RuntimeError(
-                f"All {len(saved_keys)} saved Gemini API keys are cooling down.{retry_note}{error_note} "
-                "Use Settings → AI writing → Test connection to recheck the saved keys; a key that passes will be available immediately."
+                f"All {len(saved_keys)} saved Gemini API keys are on provider cooldown.{retry_note}{error_note} "
+                "A lightweight connection check does not override a generateContent quota or rate limit. Check the selected model's quota and billing with Google, or retry after the cooldown; the app will not bypass provider limits."
             )
         return []
 
@@ -3829,7 +3997,13 @@ def _gemini_generate_request_with_rotation(
     model_name: str,
     payload: Dict[str, Any],
     timeout: int,
+    record_key_result: bool = True,
 ) -> str:
+    """Try the active key pool; optionally keep provider failures out of key health state.
+
+    Search grounding has its own quota surface, so callers may rotate keys without
+    cooling them down for otherwise unrelated text-generation requests.
+    """
     with db._gemini_rotation_lock:
         candidates = db.get_gemini_api_key_candidates()
         if not candidates:
@@ -3843,13 +4017,13 @@ def _gemini_generate_request_with_rotation(
             db.mark_gemini_api_key_attempt(key_id)
             try:
                 result = _gemini_generate_request(model_name, api_key, payload, timeout)
-                if key_id:
+                if key_id and record_key_result:
                     db.record_gemini_api_key_result(key_id, ok=True)
                 return result
             except RuntimeError as exc:
                 message = str(exc).replace(api_key, "[redacted]")
                 retryable, cooldown_seconds = _gemini_retry_policy(message)
-                if key_id:
+                if key_id and record_key_result:
                     db.record_gemini_api_key_result(
                         key_id,
                         ok=False,
@@ -4603,8 +4777,9 @@ def run_continuous_google_hunt(
         workers = max(1, min(concurrency, 6))
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
+            scan_kwargs = {"niche": niche} if niche else {}
             future_map = {
-                pool.submit(scan_shopify_store, target, max_products, 12, source_label): target
+                pool.submit(scan_shopify_store, target, max_products, 12, source_label, **scan_kwargs): target
                 for target in new_targets
             }
             pending_futs: Set[concurrent.futures.Future[Any]] = set(future_map.keys())
@@ -4638,6 +4813,20 @@ def run_continuous_google_hunt(
                         )
                     if rec.domain:
                         scanned_session_hosts.add(rec.domain.lower().removeprefix("www."))
+                    if niche and not store_matches_discovery_niche(rec, niche):
+                        total_scanned += 1
+                        skipped_store = rec.to_dict()
+                        skipped_store["status"] = "Skipped · outside selected niche"
+                        _emit({
+                            "event": "store_skipped",
+                            "scanned": total_scanned,
+                            "query": active_query,
+                            "source": source_label,
+                            "niche": niche,
+                            "store": skipped_store,
+                            "message": f"Skipped {rec.name or rec.domain}: no public storefront evidence matched {niche}.",
+                        })
+                        continue
                     store_id = db.upsert_store(rec)
                     rec_dict = rec.to_dict()
                     rec_dict["id"] = store_id
@@ -4661,6 +4850,10 @@ def run_continuous_google_hunt(
                         send_res = send_personalized_email_with_db(
                             db,
                             rec_dict,
+                            # Only honor an explicitly supplied override. The key
+                            # selected for optional search grounding must not pin
+                            # automated mail generation to a single key; letting
+                            # this be None routes drafts through the saved-key pool.
                             api_key=api_key,
                             require_fresh_quota=require_fresh_quota,
                         )

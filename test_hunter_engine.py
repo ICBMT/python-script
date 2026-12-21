@@ -7,10 +7,13 @@ import unittest
 
 from hunter_engine import (
     ALL_TYPE_FALLBACK_POOL,
+    DISCOVERY_NICHE_MATCH_TERMS,
+    DISCOVERY_NICHE_MODIFIERS,
     GoogleRateLimitController,
     HunterDatabase,
     StoreScanResult,
     _alternate_store_urls,
+    _search_via_gemini_grounding,
     build_discovery_modifiers,
     _fetch_via_curl,
     analyze_collections_html,
@@ -39,6 +42,7 @@ from hunter_engine import (
     run_continuous_google_hunt,
     scan_shopify_store,
     send_personalized_email_with_db,
+    store_matches_discovery_niche,
     verify_brevo_account,
 )
 
@@ -87,6 +91,108 @@ class HunterEngineTests(unittest.TestCase):
         focused = build_discovery_modifiers("Lahore", "Thrift & Vintage")
         self.assertTrue(all("Lahore" in term for term in focused))
         self.assertEqual(build_discovery_modifiers("coffee"), ["coffee"])
+
+    def test_each_discovery_category_has_an_explicit_final_relevance_gate(self):
+        self.assertEqual(set(DISCOVERY_NICHE_MATCH_TERMS), set(DISCOVERY_NICHE_MODIFIERS))
+        neutral_store = {
+            "name": "Everyday Essentials",
+            "domain": "everyday.example",
+            "url": "https://everyday.example",
+            "_niche_text": "A collection of simple favorites for daily living.",
+        }
+        for niche, terms in DISCOVERY_NICHE_MATCH_TERMS.items():
+            with self.subTest(niche=niche):
+                self.assertTrue(store_matches_discovery_niche({
+                    **neutral_store,
+                    "_niche_text": f"Curated products for {terms[0]} customers.",
+                }, niche))
+                self.assertFalse(store_matches_discovery_niche(neutral_store, niche))
+        self.assertTrue(store_matches_discovery_niche(neutral_store, ""))
+
+    def test_selected_niche_rejects_unrelated_shop_before_inventory_and_contact_scan(self):
+        import json
+        from unittest import mock
+
+        calls = []
+
+        def fake_fetch(url, **_kwargs):
+            calls.append(url)
+            if url.endswith("/meta.json"):
+                return 200, url, json.dumps({"name": "Everyday Apparel", "description": "Modern outerwear and denim"})
+            if url == "https://everyday.example":
+                return 200, url, '<script src="https://cdn.shopify.com/theme.js"></script><h1>Everyday Apparel</h1>'
+            if url.startswith("https://everyday.example/collections/all/products.json") or url.startswith("https://everyday.example/products.json"):
+                return 200, url, json.dumps({"products": [{"title": "Leather Jacket", "product_type": "Outerwear", "tags": ["clothing"]}]})
+            raise RuntimeError("No relevance evidence available")
+
+        with (
+            mock.patch("hunter_engine.is_safe_public_url", return_value=(True, "")),
+            mock.patch("hunter_engine.fetch_url", side_effect=fake_fetch),
+        ):
+            result = scan_shopify_store(
+                "https://everyday.example",
+                discovery_source="CommonCrawl Index",
+                niche="Coffee & Specialty Food",
+            )
+
+        self.assertEqual(result.status, "Skipped · outside selected niche")
+        self.assertIn("Coffee & Specialty Food", result.error_message)
+        self.assertTrue(any("/collections/all/products.json?" in url for url in calls))
+        self.assertFalse(any("/contact" in url or "/policies/" in url or "/products/" in url for url in calls))
+
+    def test_continuous_hunt_filters_google_results_to_the_selected_niche(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "google-niche.db"))
+            stop_event = threading.Event()
+            events = []
+            scan_args = []
+
+            def fake_scan(target, max_products=1000, timeout=12, discovery_source="", niche=""):
+                scan_args.append((target, niche))
+                is_coffee = "coffee" in target
+                return StoreScanResult(
+                    domain=target.replace("https://", ""),
+                    name="Coffee Roasters" if is_coffee else "Everyday Apparel",
+                    url=target,
+                    is_shopify=True,
+                    status="Mixed Stock Match",
+                    discovery_source=discovery_source,
+                )
+
+            def on_event(event):
+                events.append(event)
+                processed = sum(item.get("event") in ("store_scanned", "store_skipped") for item in events)
+                if processed >= 2:
+                    stop_event.set()
+
+            with (
+                mock.patch("hunter_engine.google_search_dork", return_value={
+                    "urls": ["https://coffee.example", "https://apparel.example"],
+                    "source": "Google Search",
+                    "rate_limited": False,
+                    "cooldown_remaining": 0,
+                    "error": "",
+                }),
+                mock.patch("hunter_engine.scan_shopify_store", side_effect=fake_scan),
+            ):
+                scanned = run_continuous_google_hunt(
+                    db=db,
+                    stop_event=stop_event,
+                    concurrency=1,
+                    allow_fallback=False,
+                    niche="Coffee & Specialty Food",
+                    on_event=on_event,
+                )
+
+            self.assertEqual(scanned, 2)
+            self.assertEqual(len(scan_args), 2)
+            self.assertTrue(all(item[1] == "Coffee & Specialty Food" for item in scan_args))
+            saved = db.list_stores()
+            self.assertEqual([item["domain"] for item in saved], ["coffee.example"])
+            skipped = next(event for event in events if event.get("event") == "store_skipped")
+            self.assertIn("Coffee & Specialty Food", skipped["message"])
 
     def test_trailing_slash_product_anchors_and_http_429_reachability(self):
         import urllib.error
@@ -868,6 +974,82 @@ class HunterEngineTests(unittest.TestCase):
             self.assertNotIn(first_key, serialized)
             self.assertNotIn(second_key, serialized)
 
+    def test_gemini_grounding_429_does_not_cool_down_text_generation_keys(self):
+        import json
+        import hunter_engine
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "grounding-quota.db"))
+            keys = db.add_gemini_api_keys([
+                {"label": "Grounding key one", "api_key": "AIzaSy-grounding-one-123456"},
+                {"label": "Grounding key two", "api_key": "AIzaSy-grounding-two-654321"},
+            ])
+            with (
+                mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}),
+                mock.patch.object(hunter_engine, "_GEMINI_COOLDOWN_UNTIL", 0),
+                mock.patch(
+                    "hunter_engine._gemini_generate_request",
+                    side_effect=RuntimeError("Gemini API HTTP 429: grounding quota exhausted"),
+                ) as generate,
+            ):
+                urls, status = _search_via_gemini_grounding(
+                    "Shopify stores",
+                    db=db,
+                    model_name="gemini-2.5-flash",
+                )
+
+            self.assertEqual(urls, [])
+            self.assertEqual(status, "rate_limited")
+            self.assertEqual(generate.call_count, 2)
+            key_status = {item["id"]: item for item in db.list_gemini_api_keys()}
+            self.assertEqual(set(key_status), {item["id"] for item in keys})
+            self.assertTrue(all(item["last_status"] == "ready" for item in key_status.values()))
+            self.assertTrue(all(not item["cooldown_until"] for item in key_status.values()))
+            self.assertEqual(db.get_gemini_status()["available_key_count"], 2)
+
+            raw_draft = json.dumps({
+                "candidates": [{"content": {"parts": [{"text": json.dumps({
+                    "subject": "A relevant note",
+                    "body": "A concise observation about the public storefront.",
+                })}]}}],
+            })
+            saved_secrets = {
+                item["api_key"] for item in db.list_gemini_api_keys(include_secret=True)
+            }
+            with mock.patch("hunter_engine._gemini_generate_request", return_value=raw_draft) as generate_text:
+                draft = generate_personalized_email_gemini_with_db(
+                    db,
+                    {"name": "Coffee Roasters", "domain": "coffee.example"},
+                    {"gemini_model": "gemini-2.5-flash"},
+                )
+            self.assertEqual(draft["subject"], "A relevant note")
+            self.assertIn(generate_text.call_args.args[1], saved_secrets)
+
+    def test_gemini_generation_429_cools_the_pool_and_keeps_the_provider_detail(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "generation-quota.db"))
+            keys = db.add_gemini_api_keys([
+                {"label": "Generation key one", "api_key": "AIzaSy-generation-one-123456"},
+                {"label": "Generation key two", "api_key": "AIzaSy-generation-two-654321"},
+            ])
+            provider_error = "Gemini API HTTP 429: You exceeded your current quota, please check your plan and billing details."
+            with mock.patch("hunter_engine._gemini_generate_request", side_effect=RuntimeError(provider_error)) as generate:
+                with self.assertRaisesRegex(RuntimeError, "Last error: Gemini API HTTP 429") as raised:
+                    generate_personalized_email_gemini_with_db(
+                        db,
+                        {"name": "Example Store", "domain": "example-store.test"},
+                        {"gemini_model": "gemini-2.5-flash"},
+                    )
+            self.assertEqual(generate.call_count, 2)
+            self.assertIn("plan and billing details", str(raised.exception))
+            status = db.get_gemini_status()
+            self.assertEqual(status["available_key_count"], 0)
+            self.assertEqual(status["cooling_down_count"], len(keys))
+            self.assertTrue(all(item["last_status"] == "cooldown" for item in status["keys"]))
+
     def test_gemini_key_pool_cycles_through_each_usable_key(self):
         import json
         from unittest import mock
@@ -927,7 +1109,7 @@ class HunterEngineTests(unittest.TestCase):
                 self.assertNotIn(environment_key, json.dumps(status))
 
             with mock.patch.dict(os.environ, {"GEMINI_API_KEY": saved_key}):
-                with self.assertRaisesRegex(RuntimeError, "cooling down.*quota exhausted"):
+                with self.assertRaisesRegex(RuntimeError, "provider cooldown.*quota exhausted"):
                     db.get_gemini_api_key_candidates()
                 retriable = db.get_gemini_api_key_candidates(include_cooldown=True)
                 self.assertEqual([item["id"] for item in retriable], [key["id"]])
@@ -1086,7 +1268,7 @@ class HunterEngineTests(unittest.TestCase):
                     "account_label": "Primary",
                     "sent_count": 1,
                     "daily_limit": 1,
-                }),
+                }) as send,
                 mock.patch.object(db, "select_available_brevo_account", return_value=(None, "All sender limits exhausted.")) as select,
             ):
                 scanned = run_continuous_google_hunt(
@@ -1106,7 +1288,66 @@ class HunterEngineTests(unittest.TestCase):
             self.assertEqual(events[-1]["event"], "stopped")
             limit_event = next(event for event in events if event.get("event") == "email_limit_reached")
             self.assertEqual(limit_event["message"], "All sender limits exhausted.")
+            self.assertIsNone(send.call_args.kwargs.get("api_key"))
             select.assert_called_once_with(auto_switch=False, require_fresh_quota=True)
+
+    def test_continuous_hunt_filters_directory_fallback_to_selected_niche(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = HunterDatabase(os.path.join(tmpdir, "directory-niche.db"))
+            stop_event = threading.Event()
+            events = []
+            fallback_domains = [
+                "coffee-roasters.example",
+                "everyday-apparel.example",
+                "modern-beauty.example",
+                "home-furniture.example",
+            ]
+
+            def fake_scan(target, max_products=1000, timeout=12, discovery_source="", niche=""):
+                host = target.replace("https://", "")
+                return StoreScanResult(
+                    domain=host,
+                    name="Coffee Roasters" if host.startswith("coffee") else "Everyday Store",
+                    url=f"https://{host}",
+                    is_shopify=True,
+                    discovery_source=discovery_source,
+                )
+
+            def on_event(event):
+                events.append(event)
+                processed = sum(item.get("event") in ("store_scanned", "store_skipped") for item in events)
+                if processed >= len(fallback_domains):
+                    stop_event.set()
+
+            with (
+                mock.patch("hunter_engine.ALL_TYPE_FALLBACK_POOL", fallback_domains),
+                mock.patch("hunter_engine.google_search_dork", return_value={
+                    "urls": [],
+                    "source": "Google Search",
+                    "rate_limited": True,
+                    "cooldown_remaining": 30,
+                    "error": "Google HTTP 429 cooldown",
+                }),
+                mock.patch("hunter_engine.scan_shopify_store", side_effect=fake_scan),
+            ):
+                scanned = run_continuous_google_hunt(
+                    db=db,
+                    stop_event=stop_event,
+                    concurrency=1,
+                    allow_fallback=True,
+                    niche="Coffee & Specialty Food",
+                    on_event=on_event,
+                )
+
+            self.assertEqual(scanned, len(fallback_domains))
+            self.assertEqual([item["domain"] for item in db.list_stores()], ["coffee-roasters.example"])
+            self.assertTrue(all(
+                event.get("source") == "Store Directory (Google 429 Cooldown)"
+                for event in events if event.get("event") == "store_scanned"
+            ))
+            self.assertEqual(sum(event.get("event") == "store_skipped" for event in events), len(fallback_domains) - 1)
 
     def test_continuous_hunt_stop_and_restart_with_exhausted_directory_recovers_via_commoncrawl(self):
         from unittest import mock
@@ -1135,7 +1376,7 @@ class HunterEngineTests(unittest.TestCase):
                     "https://indie-roasters-2.myshopify.com",
                 ]
 
-            def fake_scan(target, max_products=1000, timeout=12, discovery_source=""):
+            def fake_scan(target, max_products=1000, timeout=12, discovery_source="", niche=""):
                 dom = target.replace("https://", "").split("/")[0]
                 return StoreScanResult(
                     domain=dom,
@@ -1156,7 +1397,8 @@ class HunterEngineTests(unittest.TestCase):
 
             def on_evt(evt):
                 events.append(evt)
-                if sum(1 for e in events if e.get("event") == "store_scanned") >= 2:
+                processed = sum(1 for e in events if e.get("event") in ("store_scanned", "store_skipped"))
+                if processed >= 2:
                     stop_ev.set()
 
             with (
@@ -1176,10 +1418,16 @@ class HunterEngineTests(unittest.TestCase):
                     concurrency=2,
                     allow_fallback=True,
                     rescan_existing=False,
+                    niche="Coffee & Specialty Food",
                     on_event=on_evt,
                 )
 
             self.assertEqual(scanned, 2)
+            newly_saved = [
+                item["domain"] for item in db.list_stores()
+                if item["domain"] not in ALL_TYPE_FALLBACK_POOL
+            ]
+            self.assertEqual(newly_saved, ["indie-roasters-2.myshopify.com"])
             self.assertGreaterEqual(cc_calls["count"], 2)
             self.assertEqual(sum(1 for e in events if e.get("event") == "idle_wait"), 0)
             self.assertEqual(events[-1]["event"], "stopped")
